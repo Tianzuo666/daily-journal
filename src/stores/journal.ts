@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { emptySnapshot, id, localDate, validDate, MAX_CENTS, allImages, generateOccurrences, type Snapshot, type RecurringRule, type Entry, type Note, type Category, type Appearance } from '../domain'
+import { emptySnapshot, id, localDate, validDate, MAX_CENTS, allImages, generateOccurrences, type BillTemplate, type Snapshot, type RecurringRule, type Entry, type Note, type Category, type Appearance } from '../domain'
 import { initialize, write, replaceAll, readDevice, saveDevice, metaStatement, categoryStatement, entryStatement, noteStatement, appearanceStatement, type Statement } from '../data/database'
 import { makeManifest, parseManifest, validateAppearance } from '../backup-format'
 import { files, native, type BackupFile, type StagedBackup } from '../native'
@@ -15,7 +15,7 @@ export const useJournal = defineStore('journal', () => {
   const saving = ref(0)
   const device = ref<Record<string, number | boolean | string>>({}), today = ref(localDate())
   const pending = computed(() => data.value.occurrences.filter(o => o.state === 'pending').sort((a, b) => a.dueDate.localeCompare(b.dueDate)))
-  const backupDue = computed(() => device.value.reminders !== false && [...data.value.entries, ...data.value.notes].some(item => !item.deletedAt)
+  const backupDue = computed(() => device.value.reminders !== false && (data.value.templates.length > 0 || [...data.value.entries, ...data.value.notes].some(item => !item.deletedAt))
     && Number(device.value.changedAt ?? 0) > Number(device.value.exportedDataAt ?? device.value.exportedAt ?? 0) && Date.now() - Number(device.value.exportedAt ?? 0) >= 7 * 86_400_000 && device.value.dismissedDay !== today.value)
   const busy = computed(() => !!processing.value)
   let tail: Promise<unknown> = Promise.resolve()
@@ -55,6 +55,7 @@ export const useJournal = defineStore('journal', () => {
     await exclusive(async () => {
       const category = data.value.categories.find(c => c.id === entry.categoryId)
       if (!category || category.type !== entry.type) throw new Error('请选择与收支类型匹配的分类')
+      if (entry.remark.length > 500) throw new Error('请将备注缩短至 500 字以内')
       if (!Number.isSafeInteger(entry.amountCents) || entry.amountCents < 1 || entry.amountCents > MAX_CENTS || !validDate(entry.date)) throw new Error('金额或日期无效')
       if (data.value.entries.find(e => e.id === entry.id)?.deletedAt) throw new Error('账单已在回收站，请先恢复')
       const next = clone(data.value), occurrence = next.occurrences.find(o => o.id === occurrenceId)
@@ -153,7 +154,7 @@ export const useJournal = defineStore('journal', () => {
   async function deleteCategory(categoryId: string) {
     await exclusive(async () => {
       if (data.value.categories.length <= 1) throw new Error('至少需要保留一个记账分类')
-      if (categoryUse(categoryId).total) throw new Error('分类仍被账单或周期规则引用，请使用合并')
+      if (categoryUse(categoryId).total) throw new Error('分类仍被账单、模板或周期规则引用，请使用合并')
       const next = clone(data.value); next.categories = next.categories.filter(c => c.id !== categoryId)
       next.recent.income = next.recent.income.filter(c => c !== categoryId); next.recent.expense = next.recent.expense.filter(c => c !== categoryId)
       await write([{ statement: 'DELETE FROM categories WHERE id=?', values: [categoryId] }, metaStatement(next)]); data.value = next; await changed()
@@ -201,7 +202,7 @@ export const useJournal = defineStore('journal', () => {
     await run('正在导出账单…', async () => {
       if (!native) throw new Error('导出需要在安卓版本中使用')
       const cell = (value: string) => `"${(/^[=+\-@\t\r]/.test(value) ? `'${value}` : value).replaceAll('"', '""')}"`
-      const rows = [['日期', '类型', '金额（元）', '分类', '备注'], ...data.value.entries.filter(e => !e.deletedAt).sort((a, b) => b.date.localeCompare(a.date)).map(e => [e.date, e.type === 'income' ? '收入' : '支出', (e.amountCents / 100).toFixed(2), data.value.categories.find(c => c.id === e.categoryId)?.name ?? '', e.remark])]
+      const rows = [['日期', '时间', '类型', '金额（元）', '分类', '备注', '是否计入统计'], ...data.value.entries.filter(e => !e.deletedAt).sort((a, b) => b.date.localeCompare(a.date)).map(e => [e.date, e.time || '', e.type === 'income' ? '收入' : '支出', (e.amountCents / 100).toFixed(2), data.value.categories.find(c => c.id === e.categoryId)?.name ?? '', e.remark, e.excluded ? '否' : e.date > today.value ? '未到日期' : '是'])]
       const name = `日常记-账单-${localDate()}.csv`
       const file = await files.createTextExport({ name, content: '\ufeff' + rows.map(row => row.map(cell).join(',')).join('\r\n') })
       await files.exportFile({ path: file.path, name, mime: 'text/csv' })
@@ -210,7 +211,7 @@ export const useJournal = defineStore('journal', () => {
   async function exportNotes() {
     await run('正在导出记录和图片…', async () => {
       if (!native) throw new Error('导出需要在安卓版本中使用')
-      const file = await files.createNotesExport({ notes: JSON.stringify(data.value.notes.filter(n => !n.deletedAt).map(n => ({ ...n, tagNames: (n.tagIds ?? []).map(t => data.value.tags.find(tag => tag.id === t)?.name ?? '') }))) })
+      const file = await files.createNotesExport({ notes: JSON.stringify(data.value.notes.filter(n => !n.deletedAt)) })
       await files.exportFile({ path: file.path, name: `日常记-记录-${localDate()}.zip`, mime: 'application/zip' })
     })
   }
@@ -242,14 +243,15 @@ export const useJournal = defineStore('journal', () => {
   function categoryUse(categoryId: string) {
     const active = data.value.entries.filter(e => e.categoryId === categoryId && !e.deletedAt).length, trash = data.value.entries.filter(e => e.categoryId === categoryId && e.deletedAt).length
     const rules = data.value.rules.filter(r => r.categoryId === categoryId).length, periods = data.value.occurrences.filter(o => o.categoryId === categoryId).length
-    return { active, trash, rules, periods, total: active + trash + rules + periods }
+    const templates = data.value.templates.filter(t => t.categoryId === categoryId).length
+    return { active, trash, rules, periods, templates, total: active + trash + rules + periods + templates }
   }
   async function mergeCategory(sourceId: string, targetId: string) {
     await run('正在备份并合并分类…', async () => {
       const next = clone(data.value), source = next.categories.find(c => c.id === sourceId), target = next.categories.find(c => c.id === targetId)
       if (!source || !target || source.id === target.id || source.type !== target.type) throw new Error('只能合并不同的同类型分类')
       const recovery = await createBackupInside()
-      for (const item of [...next.entries, ...next.rules, ...next.occurrences]) if (item.categoryId === sourceId) item.categoryId = targetId
+      for (const item of [...next.entries, ...next.rules, ...next.occurrences, ...next.templates]) if (item.categoryId === sourceId) item.categoryId = targetId
       for (const type of ['income', 'expense'] as const) next.recent[type] = [...new Set(next.recent[type].map(c => c === sourceId ? targetId : c))]
       next.categories = next.categories.filter(c => c.id !== sourceId); await commit(next)
       window.dispatchEvent(new CustomEvent('journal-category-merged', { detail: { sourceId, targetId } })); notify(`已合并；保护备份：${recovery.name}`)
@@ -258,14 +260,42 @@ export const useJournal = defineStore('journal', () => {
   async function reorderCategories(type: Category['type'], ids: string[]) {
     await mutate(next => { const group = next.categories.filter(c => c.type === type); if (group.length !== ids.length || new Set(ids).size !== ids.length || !group.every(c => ids.includes(c.id))) throw new Error('分类列表已变化'); group.forEach(c => { c.position = ids.indexOf(c.id) }) })
   }
-  async function saveTag(name: string, tagId: string = id()): Promise<string> {
-    name = name.trim()
-    if (!name || name.length > 20) throw new Error('标签需为1～20字')
-    const existing = data.value.tags.find(t => t.name === name && t.id !== tagId)
-    if (existing) { if (data.value.tags.some(t => t.id === tagId)) throw new Error('已有同名标签'); return existing.id }
-    await mutate(next => { next.tags = [...next.tags.filter(t => t.id !== tagId), { id: tagId, name }] }); return tagId
+  // 模板用数组顺序持久化，只写元数据，不重写历史账单。
+  async function updateTemplates(change: (items: BillTemplate[]) => void) {
+    await exclusive(async () => {
+      const next = { ...data.value, templates: clone(data.value.templates) }
+      change(next.templates)
+      makeManifest(next)
+      await write([metaStatement(next)])
+      data.value = next
+      await changed()
+    })
   }
-  async function deleteTag(tagId: string) { await mutate(next => { next.tags = next.tags.filter(t => t.id !== tagId); next.notes.forEach(n => { n.tagIds = (n.tagIds ?? []).filter(t => t !== tagId) }) }) }
+  async function saveTemplate(template: BillTemplate) {
+    const item = clone(template)
+    item.name = item.name.trim()
+    await updateTemplates(list => {
+      if (!item.name || item.name.length > 20) throw new Error('模板名称需为 1～20 字')
+      if (list.some(t => t.id !== item.id && t.name === item.name)) throw new Error('请换一个模板名称')
+      if (!data.value.categories.some(c => c.id === item.categoryId && c.type === item.type)) throw new Error('请重新选择分类')
+      const index = list.findIndex(t => t.id === item.id)
+      if (index < 0) list.push(item)
+      else list[index] = item
+    })
+  }
+  // 按当前列表校验拖动顺序，防止过期操作丢掉新增模板。
+  async function reorderTemplates(ids: string[]) {
+    await updateTemplates(list => {
+      if (ids.length !== list.length || new Set(ids).size !== ids.length || list.some(t => !ids.includes(t.id))) throw new Error('模板已变化，请重试')
+      list.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id))
+    })
+  }
+  async function deleteTemplate(templateId: string) {
+    await updateTemplates(list => {
+      const index = list.findIndex(t => t.id === templateId)
+      if (index >= 0) list.splice(index, 1)
+    })
+  }
   async function saveRule(input: RecurringRule) {
     await maintenance()
     await mutate(next => {
@@ -281,6 +311,6 @@ export const useJournal = defineStore('journal', () => {
   async function deleteRule(ruleId: string) { await maintenance(); await mutate(next => { const rule = next.rules.find(r => r.id === ruleId); if (rule) { rule.deleted = true; rule.enabled = false } }) }
   async function skipOccurrence(occurrenceId: string) { await mutate(next => { const item = next.occurrences.find(o => o.id === occurrenceId); if (item && item.state !== 'confirmed') item.state = item.state === 'pending' ? 'skipped' : 'pending' }) }
   async function deleteBackup(file: BackupFile) { await run('正在删除本机备份…', async () => { await files.deleteBackup({ path: file.path }); await refreshFiles() }) }
-  function newNote(): Note { return { id: id(), title: '', body: '', todos: [], images: [], pinned: false, position: 0, createdAt: Date.now(), updatedAt: Date.now(), recordDate: localDate(), tagIds: [], deletedAt: 0 } }
-  return { data, ready, bootError, processing, busy, message, imageDirectory, backups, saving, device, today, pending, backupDue, notify, boot, updateDevice, maintenance, refreshFiles, saveEntry, deleteEntry, saveNote, deleteNote, togglePin, reorder, saveAppearance, saveCategory, deleteCategory, backup, chooseBackup, restore, exportBackup, exportLedger, exportNotes, newNote, restoreItem, purge, categoryUse, mergeCategory, reorderCategories, saveTag, deleteTag, saveRule, deleteRule, skipOccurrence, deleteBackup }
+  function newNote(): Note { return { id: id(), title: '', body: '', todos: [], images: [], pinned: false, position: 0, createdAt: Date.now(), updatedAt: Date.now(), recordDate: localDate(), deletedAt: 0 } }
+  return { data, ready, bootError, processing, busy, message, imageDirectory, backups, saving, device, today, pending, backupDue, notify, boot, updateDevice, maintenance, refreshFiles, saveEntry, deleteEntry, saveNote, deleteNote, togglePin, reorder, saveAppearance, saveCategory, deleteCategory, backup, chooseBackup, restore, exportBackup, exportLedger, exportNotes, newNote, restoreItem, purge, categoryUse, mergeCategory, reorderCategories, saveTemplate, deleteTemplate, reorderTemplates, saveRule, deleteRule, skipOccurrence, deleteBackup }
 })

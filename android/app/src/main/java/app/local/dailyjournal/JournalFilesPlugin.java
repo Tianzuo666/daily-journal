@@ -83,9 +83,9 @@ public class JournalFilesPlugin extends Plugin {
     }
     private JSONArray manifestImages(JSONObject manifest) throws Exception {
         int version = manifest.getInt("version");
-        if (!"daily-journal".equals(manifest.getString("format")) || (version != 1 && version != 2)) throw new IOException("备份格式或版本不支持");
+        if (!"daily-journal".equals(manifest.getString("format")) || (version != 1 && version != 2 && version != 3)) throw new IOException("备份格式或版本不支持");
         JSONArray notes = new JSONArray(manifest.getJSONObject("data").getJSONArray("notes").toString()), images = new JSONArray(); Set<String> names = new HashSet<>();
-        if (version == 2) { JSONArray entries = manifest.getJSONObject("data").getJSONArray("entries"); for (int i = 0; i < entries.length(); i++) notes.put(entries.getJSONObject(i)); }
+        if (version >= 2) { JSONArray entries = manifest.getJSONObject("data").getJSONArray("entries"); for (int i = 0; i < entries.length(); i++) notes.put(entries.getJSONObject(i)); }
         for (int n = 0; n < notes.length(); n++) {
             JSONArray attachments = notes.getJSONObject(n).optJSONArray("images");
             if (attachments == null) attachments = new JSONArray();
@@ -285,7 +285,7 @@ public class JournalFilesPlugin extends Plugin {
                     String title = note.getString("title").replace('\n', ' '); if (title.trim().isEmpty()) title = "无标题记录";
                     index.append("- ").append(title).append("：notes/").append(noteId).append(".md\n");
                     StringBuilder text = new StringBuilder("# ").append(title).append("\n\n创建时间：").append(new Date(note.getLong("createdAt"))).append("\n置顶：").append(note.getBoolean("pinned") ? "是" : "否").append("\n排序：").append(note.getLong("position")).append("\n\n").append(note.getString("body")).append("\n\n");
-                    text.append("\n记录日期：").append(note.optString("recordDate", "")).append("\n标签：").append(note.optJSONArray("tagNames")).append("\n\n");
+                    text.append("\n记录日期：").append(note.optString("recordDate", "")).append("\n\n");
                     JSONArray todos = note.getJSONArray("todos");
                     for (int i = 0; i < todos.length(); i++) { JSONObject todo = todos.getJSONObject(i); text.append(todo.getBoolean("done") ? "- [x] " : "- [ ] ").append(todo.getString("text").replace('\n', ' ')).append('\n'); }
                     JSONArray images = note.getJSONArray("images");

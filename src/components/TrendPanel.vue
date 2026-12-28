@@ -1,51 +1,107 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { filterEntries, localDate, money, monthBounds, type LedgerFilter } from '../domain'
+import { computed, ref, watch } from 'vue'
+import { money, monthBounds, type Entry, type LedgerFilter } from '../domain'
+import { daysBetween, offsetDay, offsetMonth, sum, type Span } from '../ledger'
 import { useJournal } from '../stores/journal'
-const props = defineProps<{ filter: LedgerFilter; recent: 6 | 12 | null }>(), emit = defineEmits<{ recent: [6 | 12]; month: [string, string] }>(), store = useJournal()
-const rows = computed(() => {
-  const data = filterEntries(store.data.entries, props.filter), months = new Set(data.map(e => e.date.slice(0, 7)))
-  if (props.filter.from && props.filter.to) {
-    const date = new Date(props.filter.from.slice(0, 7) + '-01T12:00:00'), end = props.filter.to.slice(0, 7)
-    while (localDate(date).slice(0, 7) <= end) { months.add(localDate(date).slice(0, 7)); date.setMonth(date.getMonth() + 1) }
+
+const props = defineProps<{ filter: LedgerFilter; rows: Entry[]; recent: 6 | 12 | null }>()
+const emit = defineEmits<{ recent: [6 | 12]; details: [range: Span] }>()
+const store = useJournal()
+const modes = ['日','周','月'] as const
+const unit = ref<typeof modes[number]>('日'), page = ref(''), selected = ref('')
+const extent = computed(() => {
+  const dates = props.rows.map(e => e.date).sort()
+  const from = props.filter.from || dates[0] || store.today
+  const end = props.filter.to || dates.at(-1) || store.today
+  return { from, to: end > store.today ? store.today : end }
+})
+// 日按月、周按季、月按年分屏，避免长日期范围生成大量空柱。
+watch([() => props.filter.from, () => props.filter.to], () => {
+  unit.value = extent.value.from.slice(0,7) === extent.value.to.slice(0,7) ? '日' : '月'
+  page.value = ''
+}, { immediate: true })
+watch(unit, () => { page.value = ''; selected.value = '' })
+const chart = computed(() => {
+  const { from, to } = extent.value
+  const end = page.value || to
+  const month = end.slice(0,7)
+  const step = unit.value === '日' ? 1 : unit.value === '周' ? 7 : 0
+  const weekday = (d: string) => (new Date(d + 'T12:00:00').getDay() + 6) % 7
+  const lower = step === 7 ? offsetDay(end, -weekday(end) - 7*11) : offsetMonth(month, step ? 0 : -11) + '-01'
+  const start = lower < from ? from : lower
+  const buckets: (Span & { label: string; amount: number; count: number })[] = []
+  const rows = props.rows.filter(e => e.date >= start && e.date <= end)
+  for (let d = start; d <= end;) {
+    const last = step === 1 ? d : step === 7 ? offsetDay(d,6-weekday(d)) : monthBounds(d.slice(0,7)).to
+    const until = last < end ? last : end
+    const items = rows.filter(e => e.date >= d && e.date <= until)
+    buckets.push({ from: d, to: until, amount: sum(items), count: items.length, label: step === 1 ? String(+d.slice(8)) : step === 7 ? d.slice(5) : d.slice(0,7) })
+    if (until >= end) break
+    d = offsetDay(until,1)
   }
-  return [...months].sort().map(month => {
-    const values = data.filter(e => e.date.startsWith(month) && (month !== store.today.slice(0, 7) || e.date <= store.today)), sum = (type: 'income' | 'expense') => values.filter(e => e.type === type).reduce((a, e) => a + e.amountCents, 0)
-    return { month, income: sum('income'), expense: sum('expense') }
-  })
+  const daily = rows.length && step === 1 ? Math.round(sum(rows) / (daysBetween(start,end) + 1)) : 0
+  const next = step === 7 ? offsetDay(end, 84) : monthBounds(offsetMonth(month, step ? 1 : 12)).to
+  return { buckets, daily, max: Math.max(1,...buckets.map(b => b.amount)), start, end, prev: start > from ? offsetDay(start,-1) : '', next: end < to ? next < to ? next : '' : null }
 })
-const max = computed(() => Math.max(1, ...rows.value.map(row => props.filter.type === 'income' ? row.income : row.expense)))
-const comparison = computed(() => {
-  const month = props.filter.from.slice(0, 7)
-  if (!month || month !== props.filter.to.slice(0, 7)) return null
-  const bounds = monthBounds(month), isCurrent = month === store.today.slice(0, 7)
-  if (props.filter.from !== bounds.from || props.filter.to !== bounds.to && (!isCurrent || props.filter.to !== store.today) || month > store.today.slice(0, 7)) return null
-  const date = new Date(bounds.from + 'T12:00:00'); date.setMonth(date.getMonth() - 1)
-  const previous = monthBounds(localDate(date).slice(0, 7)), from = previous.from, to = isCurrent ? `${from.slice(0, 7)}-${String(Math.min(Number(store.today.slice(8)), Number(previous.to.slice(8)))).padStart(2, '0')}` : previous.to
-  const sum = (start: string, end: string, type: 'income' | 'expense') => filterEntries(store.data.entries, { ...props.filter, from: start, to: end }).filter(e => e.type === type).reduce((a, e) => a + e.amountCents, 0)
-  const types: ('expense' | 'income')[] = props.filter.type ? [props.filter.type] : ['expense', 'income']
-  return { from, to, values: types.map(type => { const before = sum(from, to, type), current = sum(bounds.from, isCurrent ? store.today : bounds.to, type); return { type, before, change: before ? (current - before) / before * 100 : null } }) }
-})
-// 下钻日期取本月与原范围的交集，保证明细和刚看到的趋势金额一致。
-function details(month: string) {
-  const bounds = monthBounds(month)
-  const from = props.filter.from && props.filter.from > bounds.from ? props.filter.from : bounds.from
-  let to = props.filter.to && props.filter.to < bounds.to ? props.filter.to : bounds.to
-  if (month === store.today.slice(0, 7) && to > store.today) to = store.today
-  if (from <= to) emit('month', from, to)
+const current = computed(() => chart.value.buckets.find(b => b.from === selected.value) || chart.value.buckets.at(-1))
+function flip(end: string | null) {
+  if (end === null) return
+  selected.value = ''
+  page.value = end
 }
 </script>
 <template>
-  <section class="panel stack compact-stack"><h2>{{ filter.type === 'income' ? '收入趋势' : filter.type === 'expense' ? '支出趋势' : '月度收支趋势' }}</h2><div class="toolbar"><button class="filter-option" :class="{ active: recent === 6 }" :aria-pressed="recent === 6" :aria-expanded="recent === 6" @click="emit('recent', 6)">近6个月</button><button class="filter-option" :class="{ active: recent === 12 }" :aria-pressed="recent === 12" :aria-expanded="recent === 12" @click="emit('recent', 12)">近12个月</button></div><p class="muted">跟随当前筛选；本月截至今天。再点已选范围可收起，点击月份查看明细。</p>
-    <button v-for="row in rows" :key="row.month" class="trend-row" @click="details(row.month)"><span>{{ row.month }}</span><span v-if="filter.type !== 'income'" class="trend-primary">支出 ¥{{ money(row.expense) }}</span><span v-if="filter.type !== 'expense'" :class="{ 'trend-primary': filter.type === 'income' }">收入 ¥{{ money(row.income) }}</span><div class="stat-bar"><span :style="{ width: `${(filter.type === 'income' ? row.income : row.expense) / max * 100}%` }"></span></div></button>
-    <div v-if="comparison"><p class="muted">上期：{{ comparison.from }} 至 {{ comparison.to }}</p><p v-for="item in comparison.values" :key="item.type">{{ item.type === 'income' ? '收入' : '支出' }}：{{ item.change === null ? '上期无金额' : `${item.change >= 0 ? '+' : ''}${item.change.toFixed(1)}%` }}</p></div>
-  </section>
+  <div class="stack compact-stack">
+    <div class="toolbar">
+      <button v-for="n in ([6,12] as const)" :key="n" class="filter-option" :class="{active:recent===n}" :aria-pressed="recent===n" @click="emit('recent',n)">近{{ n }}个月</button>
+    </div>
+    <div class="segmented"><button v-for="u in modes" :key="u" :class="{active:unit===u}" @click="unit=u">按{{ u }}</button></div>
+    <template v-if="current">
+      <div class="row">
+        <button class="icon-button" aria-label="上一段" :disabled="!chart.prev" @click="flip(chart.prev)">‹</button>
+        <span class="muted">{{ chart.start }} 至 {{ chart.end }}</span>
+        <button class="icon-button" aria-label="下一段" :disabled="chart.next===null" @click="flip(chart.next)">›</button>
+      </div>
+      <div class="bars">
+        <button v-for="b in chart.buckets" :key="b.from" :aria-pressed="current.from===b.from" :aria-label="b.from+' 至 '+b.to+' 金额 '+money(b.amount)" @click="selected=b.from">
+          <i :style="{ height: Math.max(1, b.amount/chart.max*100)+'%' }"></i>
+        </button>
+        <span v-if="chart.daily" class="guide" :style="{ bottom: chart.daily/chart.max*100+'%' }"></span>
+      </div>
+      <div class="row muted"><span>{{ chart.buckets[0].label }}</span><span v-if="chart.daily">虚线 · 日均 ¥{{ money(chart.daily) }}</span><span>{{ chart.buckets.at(-1)?.label }}</span></div>
+      <button class="secondary full" @click="emit('details',{from:current.from,to:current.to})">
+        {{ current.from }}{{ current.from!==current.to?' 至 '+current.to:'' }} · {{ current.count }} 笔 · ¥{{ money(current.amount) }} ›
+      </button>
+    </template>
+    <p v-else class="muted">所选日期尚未到达</p>
+  </div>
 </template>
-
 <style scoped>
-.trend-row > .trend-primary {
-  margin-top: 5px;
-  font-size: 16px;
-  font-weight: 600;
+.bars {
+  display: flex;
+  height: 130px;
+  position: relative;
+}
+.bars button {
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  min-width: 0;
+  padding: 0 1px;
+}
+.bars i {
+  width: 100%;
+  max-width: 38px;
+  background: var(--action);
+  border-radius: 4px 4px 0 0;
+  opacity: .55;
+}
+.bars button[aria-pressed=true] i { opacity: 1; }
+.guide {
+  position: absolute;
+  width: 100%;
+  border-top: 1px dashed var(--ink);
+  pointer-events: none;
 }
 </style>

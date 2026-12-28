@@ -2,7 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { App as CapacitorApp } from '@capacitor/app'
-import { showConfirmDialog } from 'vant'
+import { Icon as VanIcon, showConfirmDialog } from 'vant'
+import 'vant/lib/icon/style'
 import { useJournal, errorMessage } from './stores/journal'
 import { native, files } from './native'
 import { applyTheme } from './theme'
@@ -20,7 +21,7 @@ watch([() => store.ready, visible, () => store.backupDue], ([ready, unlocked, du
 })
 const media = window.matchMedia('(prefers-color-scheme: dark)'), systemDark = ref(media.matches)
 const onTheme = (event: MediaQueryListEvent) => { systemDark.value = event.matches }
-const active = computed(() => route.path.startsWith('/notes') ? 'notes' : ['/settings', '/appearance', '/categories', '/privacy', '/trash', '/tags'].includes(route.path) ? 'settings' : 'ledger')
+const active = computed(() => route.path.startsWith('/notes') ? 'notes' : ['/settings', '/appearance', '/categories', '/privacy', '/trash', '/backup'].includes(route.path) ? 'settings' : 'ledger')
 let heartbeat: ReturnType<typeof setInterval> | undefined
 const refreshForeground = () => { if (!document.hidden) { security.checking = native; void security.refresh(); if (store.ready) void store.maintenance().catch(handleError) } }
 let removeBack: (() => Promise<void>) | undefined
@@ -40,7 +41,7 @@ onMounted(async () => {
       const event = new Event('journal-back', { cancelable: true })
       if (!window.dispatchEvent(event)) return
       if (route.path.startsWith('/notes/')) { await router.push('/notes'); return }
-      if (['/appearance', '/categories', '/privacy', '/trash', '/tags'].includes(route.path)) { await router.push('/settings'); return }
+      if (['/appearance', '/categories', '/privacy', '/trash', '/backup'].includes(route.path)) { await router.push('/settings'); return }
       if (route.path === '/recurring') { await router.push('/ledger'); return }
       try { await showConfirmDialog({ title: '退出日常记？', message: '已保存的内容保留在本机。', confirmButtonText: '退出', cancelButtonText: '继续使用' }); await CapacitorApp.exitApp() } catch { /* 取消退出。 */ }
     })
@@ -53,7 +54,7 @@ function handleError(error: unknown) { store.notify(errorMessage(error)) }
 
 <template>
   <div class="app-shell">
-    <div v-if="reminderVisible && visible" class="backup-reminder"><span>有内容尚未另存到应用外，请备份以免卸载后丢失。</span><button @click="reminderVisible = false; router.push('/settings')">去备份</button><button @click="reminderVisible = false">知道了</button></div>
+    <div v-if="reminderVisible && visible" class="backup-reminder"><span>有内容尚未另存到应用外，请备份以免卸载后丢失。</span><button @click="reminderVisible = false; router.push('/backup')">去备份</button><button @click="reminderVisible = false">知道了</button></div>
     <div v-if="!native" class="preview-banner">浏览器仅预览界面，修改在刷新后丢失；正式数据保存在安卓本机。</div>
     <main v-if="store.ready" v-show="visible"><RouterView v-slot="{ Component }"><KeepAlive include="LedgerView,NotesView"><component :is="Component" /></KeepAlive></RouterView></main>
     <div v-if="!security.loaded" class="lock-screen"><p>{{ security.error || '正在读取密码锁…' }}</p><button class="secondary" @click="security.refresh()">重试</button></div>
@@ -63,9 +64,15 @@ function handleError(error: unknown) { store.notify(errorMessage(error)) }
       <button v-if="store.bootError" class="secondary" @click="store.boot().catch(handleError)">重试</button>
     </div>
     <nav v-if="store.ready && visible && !route.path.startsWith('/notes/')" class="bottom-nav" aria-label="主导航">
-      <RouterLink to="/ledger" :class="{ selected: active === 'ledger' }"><span aria-hidden="true">▤</span>记账</RouterLink>
-      <RouterLink to="/notes" :class="{ selected: active === 'notes' }"><span aria-hidden="true">▧</span>记录</RouterLink>
-      <RouterLink to="/settings" :class="{ selected: active === 'settings' }"><span aria-hidden="true">⚙</span>设置</RouterLink>
+      <RouterLink to="/ledger" :class="{ selected: active === 'ledger' }">
+        <span aria-hidden="true"><VanIcon :name="active === 'ledger' ? 'bill' : 'bill-o'" /></span>记账
+      </RouterLink>
+      <RouterLink to="/notes" :class="{ selected: active === 'notes' }">
+        <span aria-hidden="true"><VanIcon :name="active === 'notes' ? 'records' : 'records-o'" /></span>记录
+      </RouterLink>
+      <RouterLink to="/settings" :class="{ selected: active === 'settings' }">
+        <span aria-hidden="true"><VanIcon :name="active === 'settings' ? 'setting' : 'setting-o'" /></span>设置
+      </RouterLink>
     </nav>
     <div v-if="store.message" class="toast" role="status" aria-live="polite">{{ store.message }}</div>
     <div v-if="store.busy" class="busy-mask" role="status" aria-live="polite"><div class="busy-content">{{ store.processing }}</div></div>

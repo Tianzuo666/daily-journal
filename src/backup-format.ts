@@ -1,7 +1,7 @@
 import { MAX_CENTS, validDate, emptySnapshot, localDate, type Snapshot, type Appearance, type Occurrence, type RecurringRule, type Entry, type Note } from './domain'
 
 export const BACKUP_FORMAT = 'daily-journal'
-export const BACKUP_VERSION = 2
+export const BACKUP_VERSION = 3
 export const imageFilePattern = /^[0-9a-f-]{36}\.(jpg|png|webp)$/
 export interface Manifest { format: typeof BACKUP_FORMAT; version: number; createdAt: number; data: Snapshot }
 
@@ -25,7 +25,7 @@ export function parseManifest(raw: string): Manifest {
   let manifest: unknown
   try { manifest = JSON.parse(raw) } catch { throw new Error('备份清单不是有效 JSON') }
   requireValue(object(manifest) && manifest.format === BACKUP_FORMAT, '不是本应用的备份')
-  requireValue(manifest.version === 1 || manifest.version === BACKUP_VERSION, '版本不支持，请使用兼容版本的应用')
+  requireValue(manifest.version === 1 || manifest.version === 2 || manifest.version === BACKUP_VERSION, '版本不支持，请使用兼容版本的应用')
   requireValue(integer(manifest.createdAt, 1), '备份时间错误')
   const data = manifest.data
   requireValue(object(data), '缺少数据')
@@ -71,6 +71,28 @@ export function parseManifest(raw: string): Manifest {
   validateAppearance(data.appearance)
   const defaults = emptySnapshot()
   const normalized: Snapshot = { ...defaults, categories: categories as unknown as Snapshot['categories'], entries: entries as unknown as Entry[], notes: notes as unknown as Note[], appearance: data.appearance as Appearance }
+  // 旧格式没有排除标记、外观和模板，升级时不改变历史统计。
+  if (manifest.version === 3) {
+    for (const c of normalized.categories) {
+      requireValue(c.icon === undefined || identifier(c.icon), '分类图标错误')
+      requireValue(c.color === undefined || (typeof c.color === 'string' && /^#[0-9a-f]{6}$/i.test(c.color)), '分类颜色错误')
+    }
+    for (const e of normalized.entries) requireValue(e.time === undefined || (typeof e.time === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(e.time)), '账单时间错误')
+    for (const e of normalized.entries) requireValue(e.excluded === undefined || (typeof e.excluded === 'boolean' && (!e.excluded || e.type === 'expense')), '账单统计标记错误')
+    requireValue(Array.isArray(data.templates) && data.templates.every(object), '模板结构错误')
+    uniqueIds(data.templates as Record<string, unknown>[], '模板')
+    const names = new Set<string>()
+    for (const t of data.templates) {
+      requireValue(text(t.name, 20) && t.name.trim() === t.name && t.name && !names.has(t.name), '模板名称无效或重复')
+      requireValue((t.type === 'income' || t.type === 'expense') && categoryMap.get(t.categoryId)?.type === t.type
+        && (t.amountCents === undefined || integer(t.amountCents, 1, MAX_CENTS)) && text(t.remark, 500), '模板内容或分类错误')
+      names.add(t.name)
+      normalized.templates.push({ id: String(t.id), name: String(t.name), type: t.type as Entry['type'], categoryId: String(t.categoryId), amountCents: t.amountCents as number | undefined, remark: String(t.remark) })
+    }
+  } else {
+    for (const c of normalized.categories) { delete c.icon; delete c.color }
+    for (const e of normalized.entries) { delete e.excluded; delete e.time }
+  }
   // 一期备份只补充二期默认值，不从旧格式推断周期或预算。
   if (manifest.version === 1) {
     normalized.notes = normalized.notes.map(n => ({ ...n, recordDate: localDate(new Date(n.createdAt)), tagIds: [], deletedAt: 0 }))

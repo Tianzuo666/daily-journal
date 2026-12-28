@@ -9,7 +9,7 @@ import SettingsView from './views/SettingsView.vue'
 import AppearanceView from './views/AppearanceView.vue'
 import CategoriesView from './views/CategoriesView.vue'
 import PrivacyView from './views/PrivacyView.vue'
-import TagsView from './views/TagsView.vue'
+import BackupView from './views/BackupView.vue'
 import TrashView from './views/TrashView.vue'
 import RecurringView from './views/RecurringView.vue'
 import './style.css'
@@ -28,7 +28,7 @@ const router = createRouter({
     { path: '/appearance', component: AppearanceView },
     { path: '/categories', component: CategoriesView },
     { path: '/privacy', component: PrivacyView },
-    { path: '/tags', component: TagsView },
+    { path: '/backup', component: BackupView },
     { path: '/trash', component: TrashView },
     { path: '/recurring', component: RecurringView },
     { path: '/:pathMatch(.*)*', redirect: '/ledger' },

@@ -26,9 +26,11 @@ export function applyTheme(appearance: Appearance, systemDark: boolean) {
   const paper = custom ? mix(background, ink === '#000000' ? '#ffffff' : '#000000', .22) : dark ? '#242925' : '#ffffff'
   const soft = mix(accent, paper, .88)
   const onSoft = contrast(accent, soft) >= 4.5 ? accent : readable(soft)
+  // 自定义主题色贴近纸面时，选择器改用可读的实心主色。
+  const action = contrast(accent, paper) >= 3 ? accent : readable(paper)
   const root = document.documentElement
   root.style.colorScheme = dark ? 'dark' : 'light'
-  for (const [name, value] of Object.entries({ background, ink, paper, soft, accent, onAccent: readable(accent), onSoft, muted: mix(ink, background, .22), line: mix(ink, paper, .86), danger: dark ? '#ffb4a1' : '#a63c2a' })) root.style.setProperty(`--${name}`, value)
+  for (const [name, value] of Object.entries({ background, ink, paper, soft, accent, action, onAction: readable(action), onAccent: readable(accent), onSoft, muted: mix(ink, background, .22), line: mix(ink, paper, .86), danger: dark ? '#ffb4a1' : '#a63c2a' })) root.style.setProperty(`--${name}`, value)
   root.style.setProperty('--van-primary-color', accent)
   root.style.setProperty('--van-button-primary-color', readable(accent))
   root.style.setProperty('--van-popup-background', paper)

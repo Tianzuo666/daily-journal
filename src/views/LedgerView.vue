@@ -2,21 +2,39 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { Button as VanButton, Popup as VanPopup, showConfirmDialog } from 'vant'
 import { useJournal, clone, errorMessage } from '../stores/journal'
-import { amountText, cents, groupEntriesByDay, id, localDate, money, monthBounds, monthFilter, validateFilter, validDate, type Entry, type LedgerFilter, type EntryDayGroup } from '../domain'
+import { amountText, cents, groupEntriesByDay, id, localDate, money, monthBounds, monthFilter, validateFilter, validDate, type Entry, type LedgerFilter, type EntryDayGroup, type EntryType, type BillTemplate, counted, localTime, filterEntries } from '../domain'
 import { findEntries } from '../data/database'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { nextTick } from 'vue'
 import AttachmentEditor from '../components/AttachmentEditor.vue'
-import TrendPanel from '../components/TrendPanel.vue'
+import { prefill, periodRemark, remarkHints, quickRanges, offsetMonth, sum } from '../ledger'
+import LedgerStats from '../components/LedgerStats.vue'
+import ExpenseCalendar from '../components/ExpenseCalendar.vue'
+import TemplateSheet from '../components/TemplateSheet.vue'
+import CategoryIcon from '../components/CategoryIcon.vue'
+import DateField from '../components/DateField.vue'
 
 defineOptions({ name: 'LedgerView' })
 const store = useJournal(), filter = ref(monthFilter()), draftFilter = reactive(monthFilter())
 const route = useRoute(), router = useRouter(), amountInput = ref<HTMLInputElement>(), picking = ref(false), occurrenceId = ref('')
-const showFilter = ref(false), filterError = ref(''), tab = ref<'list' | 'stats'>('list'), statsType = ref<'expense' | 'income'>('expense')
-const trendReturn = ref<LedgerFilter | null>(null)
+type Tab = 'list' | 'stats' | 'calendar'
+type Highlight = 'active' | 'empty' | undefined
+const showFilter = ref(false), filterError = ref(''), tab = ref<Tab>('list')
+const showTemplates = ref(false), outsideId = ref(''), highlight = ref<Highlight>()
+const history = ref<{ tab: Tab; filter: LedgerFilter; y: number; highlight: Highlight; limit: number }[]>([])
+const calendarDay = ref('')
+const previousView = computed(() => history.value.at(-1))
+const statsOrigin = computed(() => history.value.find(h => h.tab === 'stats'))
+const periods = computed(() => quickRanges(store.today))
+const amounts = [
+  { label: '不足50', min: '', max: '49.99' }, { label: '50～不足100', min: '50', max: '99.99' },
+  { label: '100～不足500', min: '100', max: '499.99' }, { label: '500及以上', min: '500', max: '' },
+]
+const sorted = computed(() => filter.value.sort === 'asc' || filter.value.sort === 'desc')
+const excludedOnly = computed(() => filter.value.scope === 'excluded')
 const recentPeriod = ref<6 | 12 | null>(null), rangeBeforeRecent = ref<{ from: string; to: string } | null>(null)
 const defaultRange = computed(() => monthBounds(store.today.slice(0, 7)))
-const hasDetailFilters = computed(() => !!(filter.value.categoryIds.length || filter.value.min.trim() || filter.value.max.trim() || filter.value.keyword.trim()))
+const hasDetailFilters = computed(() => !!(filter.value.photos || filter.value.blank || sorted.value || filter.value.scope && filter.value.scope !== 'all' || filter.value.categoryIds.length || filter.value.min.trim() || filter.value.max.trim() || filter.value.keyword.trim()))
 const hasActiveFilters = computed(() => filter.value.from !== defaultRange.value.from || filter.value.to !== defaultRange.value.to || filter.value.type !== 'expense' || hasDetailFilters.value)
 const filterCategories = computed(() => store.data.categories.filter(c => !draftFilter.type || c.type === draftFilter.type).sort((a, b) => a.type.localeCompare(b.type) || a.position - b.position))
 const entries = ref<Entry[]>([]), querying = ref(false), queryError = ref(''), limit = ref(60)
@@ -31,12 +49,18 @@ async function refresh() {
   catch (error) { if (request === queryId) { entries.value = []; queryError.value = errorMessage(error); store.notify(queryError.value) } }
   finally { if (request === queryId) querying.value = false }
 }
-watch([filter, () => store.data.entries], () => { limit.value = 60; void refresh() }, { deep: true, immediate: true })
-const income = computed(() => entries.value.filter(e => e.type === 'income').reduce((sum, e) => sum + e.amountCents, 0))
-const expense = computed(() => entries.value.filter(e => e.type === 'expense').reduce((sum, e) => sum + e.amountCents, 0))
-const dailyGroups = computed(() => groupEntriesByDay(entries.value))
+let reading: Promise<void>
+watch([filter, () => store.data.entries], () => {
+  limit.value = 60
+  reading = refresh()
+}, { deep: true, immediate: true })
+const countedEntries = computed(() => entries.value.filter(e => counted(e,store.today)))
+const income = computed(() => sum(countedEntries.value.filter(e => e.type === 'income')))
+const expense = computed(() => sum(countedEntries.value.filter(e => e.type === 'expense')))
+const dailyGroups = computed(() => groupEntriesByDay(entries.value, store.today))
 // 以整天为单位加载，跨过条数门槛时也展示完整一天，保证日小计与所见账单一致。
 const visibleGroups = computed(() => {
+  if (sorted.value) return [{date: '', entries: entries.value.slice(0, limit.value), income: 0, expense: 0}]
   const groups: EntryDayGroup[] = []; let count = 0
   for (const group of dailyGroups.value) { if (count >= limit.value) break; groups.push(group); count += group.entries.length }
   return groups
@@ -44,7 +68,7 @@ const visibleGroups = computed(() => {
 const visibleEntryCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.entries.length, 0))
 const summaryType = computed(() => filter.value.type === 'income' ? 'income' : 'expense')
 const summaryTypeName = computed(() => summaryType.value === 'income' ? '收入' : '支出')
-const summaryEntries = computed(() => entries.value.filter(e => e.type === summaryType.value))
+const summaryEntries = computed(() => countedEntries.value.filter(e => e.type === summaryType.value))
 const summaryToday = computed(() => summaryEntries.value.filter(e => e.date === store.today).reduce((sum, e) => sum + e.amountCents, 0))
 const summaryCategoryCount = computed(() => new Set(summaryEntries.value.map(e => e.categoryId)).size)
 const includesToday = computed(() => (!filter.value.from || filter.value.from <= store.today) && (!filter.value.to || filter.value.to >= store.today))
@@ -54,38 +78,79 @@ const selectedMonth = computed(() => {
   const bounds = monthBounds(month)
   return filter.value.from === bounds.from && filter.value.to === bounds.to ? month : ''
 })
-const monthLabel = computed(() => selectedMonth.value ? `${Number(selectedMonth.value.slice(0, 4))}年${Number(selectedMonth.value.slice(5, 7))}月` : !filter.value.from && !filter.value.to ? '全部日期' : '自定义日期')
+const monthLabel = computed(() => selectedMonth.value ? `${Number(selectedMonth.value.slice(0, 4))}年${Number(selectedMonth.value.slice(5, 7))}月` : !filter.value.from && !filter.value.to ? '全部日期' : (filter.value.from || '不限') + ' 至 ' + (filter.value.to || '不限'))
 const summaryLabel = computed(() => {
   const period = hasDetailFilters.value || !selectedMonth.value ? '筛选范围' : selectedMonth.value === store.today.slice(0, 7) ? '本月' : monthLabel.value
   return `${period}${summaryTypeName.value}`
 })
-const breakdown = computed(() => {
-  // 分类金额和笔数来自同一批筛选结果，点击后与目标账单列表保持一致。
-  const map = new Map<string, { sum: number; count: number }>()
-  for (const entry of entries.value) if (entry.type === statsType.value) {
-    const item = map.get(entry.categoryId) ?? { sum: 0, count: 0 }
-    item.sum += entry.amountCents; item.count++; map.set(entry.categoryId, item)
-  }
-  const total = statsType.value === 'income' ? income.value : expense.value
-  return [...map].map(([categoryId, { sum, count }]) => ({ categoryId, sum, count, ratio: total ? sum / total : 0 })).sort((a, b) => b.sum - a.sum)
-})
-const categoryName = (categoryId: string) => store.data.categories.find(c => c.id === categoryId)?.name ?? '未分类'
+const hints = computed(() => editor.value ? remarkHints(store.data.entries, editor.value, store.today) : [])
+const isExisting = computed(() => store.data.entries.some(e => e.id === editor.value?.id))
+const outside = computed(() => store.data.entries.find(e => e.id === outsideId.value && !e.deletedAt))
+const categoryFor = (id: string) => store.data.categories.find(c => c.id === id)
+const categoryName = (id: string) => categoryFor(id)?.name || '未分类'
+function clearHistory() {
+  history.value = []
+  calendarDay.value = ''
+  highlight.value = undefined
+  recentPeriod.value = null
+  rangeBeforeRecent.value = null
+}
+// 下钻保留来源视图及滚动位置，安卓返回与页面返回使用同一栈。
+function jump(target: LedgerFilter, view: Tab = 'list', mark?: Highlight) {
+  history.value.push({ tab: tab.value, filter: clone(filter.value), y: window.scrollY, highlight: highlight.value, limit: limit.value })
+  filter.value = clone(target)
+  tab.value = view
+  highlight.value = mark
+  window.scrollTo(0,0)
+}
+async function returnView() {
+  const old = history.value.pop()
+  if (!old) return
+  filter.value = old.filter
+  tab.value = old.tab
+  highlight.value = old.highlight
+  await nextTick()
+  limit.value = old.limit
+  await reading
+  if (tab.value !== old.tab || filter.value !== old.filter) return
+  await nextTick()
+  window.scrollTo(0,old.y)
+}
+function switchTab(view: Tab) {
+  if (view === tab.value && view !== 'stats') return
+  if (view === previousView.value?.tab) { void returnView(); return }
+  if (history.value.length) clearHistory()
+  tab.value = view === 'stats' && tab.value === 'stats' ? 'list' : view
+}
+function showDay(day: string) {
+  if (tab.value === 'calendar') calendarDay.value = day
+  jump({ ...filter.value, from: day, to: day })
+}
+function calendarFromStats(type: EntryType, mark: Highlight) {
+  calendarDay.value = ''
+  jump({ ...filter.value, type, scope:'included' }, 'calendar', mark)
+}
+function clearChip(change: Partial<LedgerFilter>) {
+  clearHistory()
+  filter.value = { ...filter.value, ...change }
+}
+// 编辑筛选只改临时值，应用后同步明细、日历和统计。
 function openFilter() { Object.assign(draftFilter, clone(filter.value)); filterError.value = ''; showFilter.value = true }
 // 切换收支类型只清除不适用的已选分类；空数组表示不限分类。
 function changeFilterType(type: LedgerFilter['type']) {
   draftFilter.type = type
+  if (type === 'income') draftFilter.scope = 'all'
   draftFilter.categoryIds = draftFilter.categoryIds.filter(categoryId => store.data.categories.some(c => c.id === categoryId && (!type || c.type === type)))
 }
 // 首页快捷切换与弹窗筛选共用口径，保留日期/金额等条件，仅移除类型不适用的分类。
 function selectType(type: LedgerFilter['type']) {
   const categoryIds = filter.value.categoryIds.filter(categoryId => store.data.categories.some(c => c.id === categoryId && (!type || c.type === type)))
-  filter.value = { ...filter.value, type, categoryIds }; statsType.value = type || 'expense'; trendReturn.value = null
+  clearChip({type, categoryIds, scope: type === 'income' ? 'all' : filter.value.scope})
 }
 // 选择月份切换至自然月，保留分类等其他筛选，清除旧趋势的返回状态。
-function changeMonth(event: Event) {
-  const month = (event.target as HTMLInputElement).value
+function changeMonth(month: string) {
   if (!validDate(month + '-01')) return
-  filter.value = { ...filter.value, ...monthBounds(month) }; trendReturn.value = null; recentPeriod.value = null; rangeBeforeRecent.value = null
+  clearChip(monthBounds(month))
 }
 // 日期标题使用本地日历，跨年保留年份，补记账单不按创建时间分组。
 function dayLabel(date: string) {
@@ -98,19 +163,33 @@ function toggleFilterCategory(categoryId: string) {
   draftFilter.categoryIds = draftFilter.categoryIds.includes(categoryId) ? draftFilter.categoryIds.filter(value => value !== categoryId) : [...draftFilter.categoryIds, categoryId]
 }
 function applyFilter() {
-  try { validateFilter(draftFilter); filter.value = clone(draftFilter); trendReturn.value = null; recentPeriod.value = null; rangeBeforeRecent.value = null; statsType.value = filter.value.type || 'expense'; showFilter.value = false }
+  try { validateFilter(draftFilter); filter.value = clone(draftFilter); clearHistory(); if (excludedOnly.value) tab.value = 'list'; showFilter.value = false }
   catch (error) { filterError.value = errorMessage(error) }
 }
-function openEntry(entry?: Entry) {
+// 编辑保留原账单时间，普通新增和补记预填当前时分。
+function openEntry(entry?: Entry, day?: string) {
   occurrenceId.value = ''
-  editor.value = entry ? clone(entry) : { id: id(), type: 'expense', amountCents: 0, date: localDate(), categoryId: store.data.categories.filter(c => c.type === 'expense').sort((a, b) => a.position - b.position)[0]?.id ?? '', remark: '', createdAt: Date.now(), images: [], deletedAt: 0 }
-  amount.value = entry ? amountText(entry.amountCents) : ''; formError.value = ''
+  const defaults = prefill(store.data, filter.value, store.today)
+  editor.value = entry ? clone(entry) : { id:id(), ...defaults, date: day || defaults.date, time:localTime(), amountCents:0, remark:'', createdAt:Date.now(), images:[], deletedAt:0 }
+  amount.value = entry ? amountText(entry.amountCents) : ''
+  formError.value = ''
 }
+// 模板只替换录入字段，保留当前表单的日期、时间和图片。
+function useTemplate(item: BillTemplate) {
+  if (!editor.value) return
+  Object.assign(editor.value, {type:item.type, categoryId:item.categoryId, remark:item.remark, excluded:false})
+  amount.value = item.amountCents ? amountText(item.amountCents) : ''
+  showTemplates.value = false
+  if (!amount.value) void nextTick(focusAmount)
+}
+watch(editor, value => { if (!value) showTemplates.value = false })
 // 弹窗动画结束后再聚焦，避免键盘弹起与弹窗位移动画同时触发页面滚动。
 function focusAmount() { if (editor.value && !submitting.value && !picking.value) amountInput.value?.focus({ preventScroll: true }) }
 function changeType(type: Entry['type']) {
   if (!editor.value || editor.value.type === type) return
-  editor.value.type = type; editor.value.categoryId = store.data.categories.find(c => c.type === type)?.id ?? ''
+  editor.value.type = type
+  editor.value.excluded = false
+  editor.value.categoryId = prefill(store.data, { ...filter.value, type },store.today).categoryId
 }
 async function saveEntry(again = false) {
   if (!editor.value || submitting.value || picking.value) return
@@ -118,8 +197,11 @@ async function saveEntry(again = false) {
   try {
     editor.value.amountCents = cents(amount.value)
     if (!validDate(editor.value.date)) throw new Error('请选择有效日期')
+    if (!editor.value.time) delete editor.value.time
     await store.saveEntry(editor.value, occurrenceId.value || undefined)
-    const previous = clone(editor.value); editor.value = null; occurrenceId.value = ''; store.notify('账单已保存')
+    const previous = clone(editor.value); editor.value = null; occurrenceId.value = ''
+    outsideId.value = filterEntries([previous],filter.value).length ? '' : previous.id
+    store.notify(outsideId.value ? '已保存，不在当前筛选范围' : '账单已保存')
     if (again) { await nextTick(); openEntry(); Object.assign(editor.value!, { type: previous.type, categoryId: previous.categoryId, date: previous.date }); amount.value = '' }
   } catch (error) { formError.value = errorMessage(error) } finally { submitting.value = false }
 }
@@ -130,20 +212,26 @@ async function removeEntry() {
   try { await store.deleteEntry(editor.value.id); editor.value = null; store.notify('账单已删除') } catch (error) { formError.value = errorMessage(error) } finally { submitting.value = false }
 }
 let active = false
-const back = (event: Event) => { if (active && (editor.value || showFilter.value)) { event.preventDefault(); if (!submitting.value && !picking.value) { editor.value = null; showFilter.value = false } } }
-function copyEntry() { if (!editor.value) return; const original = clone(editor.value); openEntry({ ...original, id: id(), date: localDate(), createdAt: Date.now(), images: [], deletedAt: 0 }) }
+const back = (event: Event) => {
+  if (!active) return
+  if (editor.value || showFilter.value) {
+    event.preventDefault()
+    if (!submitting.value && !picking.value) { editor.value = null; showFilter.value = false }
+  } else if (history.value.length) { event.preventDefault(); void returnView() }
+}
+function copyEntry() { if (!editor.value) return; const original = clone(editor.value); openEntry({ ...original, id: id(), excluded:false, time:localTime(), date: localDate(), createdAt: Date.now(), images: [], deletedAt: 0 }) }
 function consumeQuery() {
   if (route.path !== '/ledger') return
   const entry = store.data.entries.find(e => e.id === route.query.entry && !e.deletedAt), period = store.pending.find(o => o.id === route.query.period)
   if (entry) openEntry(entry)
-  if (period) { openEntry({ id: id(), type: period.type, categoryId: period.categoryId, amountCents: period.amountCents, remark: period.remark, date: localDate(), createdAt: Date.now(), images: [] }); occurrenceId.value = period.id }
-  if (typeof route.query.day === 'string') { filter.value = { ...monthFilter(), from: route.query.day, to: route.query.day }; statsType.value = 'expense'; tab.value = 'list'; trendReturn.value = null; recentPeriod.value = null; rangeBeforeRecent.value = null }
+  if (period) { openEntry({ id: id(), type: period.type, categoryId: period.categoryId, amountCents: period.amountCents, remark: periodRemark(period), time:localTime(), date: localDate(), createdAt: Date.now(), images: [] }); occurrenceId.value = period.id }
+  if (typeof route.query.day === 'string') { filter.value = { ...monthFilter(), from: route.query.day, to: route.query.day }; tab.value = 'list'; clearHistory() }
   if (Object.keys(route.query).length) void router.replace('/ledger')
 }
 // 合并分类同步替换所有保留中的筛选，并去重已选分类。
 function merged(event: Event) {
   const { sourceId, targetId } = (event as CustomEvent<{ sourceId: string; targetId: string }>).detail
-  for (const value of [filter.value, draftFilter, trendReturn.value]) if (value) value.categoryIds = [...new Set(value.categoryIds.map(categoryId => categoryId === sourceId ? targetId : categoryId))]
+  for (const value of [filter.value, draftFilter, ...history.value.map(h => h.filter)]) if (value) value.categoryIds = [...new Set(value.categoryIds.map(categoryId => categoryId === sourceId ? targetId : categoryId))]
 }
 function range(from: string, to: string) { filter.value = { ...filter.value, from, to } }
 // 同一快捷范围再次点击时恢复展开前日期；6/12月之间切换保留同一个返回点。
@@ -153,23 +241,6 @@ function toggleRecent(count: 6 | 12) {
   const end = new Date(store.today + 'T12:00:00'), start = new Date(end.getFullYear(), end.getMonth() - count + 1, 1)
   range(localDate(start), monthBounds(store.today.slice(0, 7)).to); recentPeriod.value = count
 }
-// 月份下钻保留其他筛选，并切换到对应账单明细。
-function monthDetails(from: string, to: string) { trendReturn.value = clone(filter.value); range(from, to); tab.value = 'list' }
-// 分类下钻只替换分类和对应收支类型，保留日期、金额、关键词及原统计返回点。
-function categoryDetails(categoryId: string) {
-  if (querying.value || queryError.value) return
-  const category = store.data.categories.find(item => item.id === categoryId)
-  if (!category || category.type !== statsType.value) return
-  trendReturn.value = clone(filter.value)
-  filter.value = { ...filter.value, type: statsType.value, categoryIds: [categoryId] }
-  tab.value = 'list'
-}
-// 当前已展开则关闭；从月份或分类明细返回时恢复之前完整的统计筛选。
-function showStats() {
-  if (tab.value === 'stats') { tab.value = 'list'; return }
-  if (trendReturn.value) { filter.value = trendReturn.value; trendReturn.value = null }
-  tab.value = 'stats'
-}
 watch(() => route.query, consumeQuery)
 onBeforeRouteLeave(() => { if (picking.value || submitting.value) return false; editor.value = null; showFilter.value = false; return true })
 onMounted(() => { window.addEventListener('journal-back', back); window.addEventListener('journal-category-merged', merged) }); onUnmounted(() => { window.removeEventListener('journal-back', back); window.removeEventListener('journal-category-merged', merged) })
@@ -178,78 +249,136 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
 
 <template>
   <header class="page-header ledger-header">
-    <div><h1>我的账单</h1><label class="ledger-month-control"><span>{{ monthLabel }}</span><svg class="ledger-month-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg><input :value="selectedMonth" type="month" min="1900-01" aria-label="选择账单月份" @change="changeMonth"></label></div>
+    <div class="grow">
+      <h1>我的账单</h1>
+      <div class="month-controls">
+        <button v-if="selectedMonth" aria-label="上个月" :disabled="selectedMonth === '1900-01'" @click="changeMonth(offsetMonth(selectedMonth,-1))">‹</button>
+        <DateField month :model-value="selectedMonth || filter.from.slice(0,7)" @update:model-value="changeMonth">{{ monthLabel }}</DateField>
+        <button v-if="selectedMonth" aria-label="下个月" :disabled="selectedMonth === '9999-12'" @click="changeMonth(offsetMonth(selectedMonth,1))">›</button>
+        <button v-if="selectedMonth !== store.today.slice(0,7)" class="text-link" @click="changeMonth(store.today.slice(0,7))">本月</button>
+      </div>
+    </div>
     <button class="icon-button filter-trigger" :class="{ active: hasActiveFilters }" :aria-label="hasActiveFilters ? '筛选账单，已启用筛选' : '筛选账单'" :aria-pressed="hasActiveFilters" :aria-expanded="showFilter" @click="openFilter"><span aria-hidden="true">☷</span><span class="filter-trigger-label">{{ hasActiveFilters ? '已筛选' : '筛选' }}</span></button>
   </header>
   <div v-if="hasDetailFilters" class="chips ledger-filter-chips">
-    <span v-for="categoryId in filter.categoryIds" :key="categoryId" class="chip">{{ categoryName(categoryId) }}</span>
-    <span v-if="filter.min || filter.max" class="chip">¥ {{ filter.min || '0' }} ～ {{ filter.max || '不限' }}</span><span v-if="filter.keyword" class="chip">{{ filter.keyword }}</span>
+    <button v-for="c in filter.categoryIds" :key="c" class="chip" @click="clearChip({categoryIds:filter.categoryIds.filter(id=>id!==c)})">{{ categoryName(c) }} ×</button>
+    <button v-if="filter.min || filter.max" class="chip" @click="clearChip({min:'',max:''})">¥ {{ filter.min || '0' }} ～ {{ filter.max || '不限' }} ×</button>
+    <button v-if="filter.keyword" class="chip" @click="clearChip({keyword:''})">{{ filter.keyword }} ×</button>
+    <button v-if="filter.blank" class="chip" @click="clearChip({blank:false})">无备注 ×</button>
+    <button v-if="filter.photos" class="chip" @click="clearChip({photos:false})">有图片 ×</button>
+    <button v-if="sorted" class="chip" @click="clearChip({sort:'date'})">金额{{ filter.sort==='asc'?'↑':'↓' }} ×</button>
+    <button v-if="filter.scope && filter.scope!=='all'" class="chip" @click="clearChip({scope:'all'})">{{ excludedOnly?'仅不计入':'仅计入' }} ×</button>
   </div>
-  <section class="summary expense-summary" :aria-label="summaryLabel" :aria-busy="querying">
+  <button v-if="previousView" class="text-link" @click="returnView">‹ 返回{{ previousView.tab==='stats'?'统计':previousView.tab==='calendar'?'日历':'明细' }}</button>
+  <button v-if="outside" class="secondary full" @click="openEntry(outside); outsideId=''">查看刚保存的账单 ›</button>
+  <section v-if="excludedOnly" class="summary expense-summary">
+    <span class="caption">未计入支出 · 单独合计</span>
+    <div class="balance">{{ querying || queryError ? '—' : '¥'+money(sum(entries)) }}</div>
+  </section>
+  <section v-else class="summary expense-summary" :aria-label="summaryLabel" :aria-busy="querying">
     <span class="caption">{{ summaryLabel }}</span><div class="balance">{{ querying ? '…' : queryError ? '—' : `¥${money(summaryType === 'income' ? income : expense)}` }}</div>
     <p v-if="hasDetailFilters || !selectedMonth" class="summary-scope">{{ filter.from || '不限开始' }} 至 {{ filter.to || '不限结束' }} · 按当前筛选汇总</p>
     <div class="pair summary-metrics">
-      <div v-if="includesToday"><span class="caption">今日{{ hasDetailFilters ? '筛选' : '' }}{{ summaryTypeName }}</span><p>{{ querying || queryError ? '—' : `¥${money(summaryToday)}` }}</p></div>
+      <button v-if="includesToday && (filter.from!==filter.to || !filter.from)" class="today-total" :disabled="querying || !!queryError" @click="showDay(store.today)"><span class="caption">今日{{ hasDetailFilters ? '筛选' : '' }}{{ summaryTypeName }}</span><p>{{ querying || queryError ? '—' : `¥${money(summaryToday)}` }}</p></button>
       <div v-else><span class="caption">涉及分类</span><p>{{ querying || queryError ? '—' : `${summaryCategoryCount} 个` }}</p></div>
-      <div><span class="caption">{{ summaryTypeName }}笔数</span><p>{{ querying || queryError ? '—' : `${summaryEntries.length} 笔` }}</p></div>
+      <div><span class="caption">{{ hasDetailFilters || !selectedMonth ? '筛选' : selectedMonth===store.today.slice(0,7)?'本月':'当月' }}{{ !filter.type ? '支出':'' }}笔数</span><p>{{ querying || queryError ? '—' : `${summaryEntries.length} 笔` }}</p></div>
     </div>
-    <p v-if="filter.type === '' && !querying && !queryError" class="summary-secondary">当前范围收入 ¥{{ money(income) }} · {{ entries.filter(entry => entry.type === 'income').length }} 笔</p>
+    <p v-if="filter.type === '' && !querying && !queryError" class="summary-secondary">当前范围收入 ¥{{ money(income) }} · {{ countedEntries.filter(entry => entry.type === 'income').length }} 笔</p>
   </section>
-  <button class="recurring-entry" @click="router.push('/recurring')"><span class="recurring-symbol" aria-hidden="true">↻</span><span class="grow">周期账单</span><span v-if="store.pending.length" class="recurring-count">{{ store.pending.length }} 项待确认</span><span v-else class="muted">管理规则</span><span aria-hidden="true">›</span></button>
+  <button :class="store.pending.length ? 'recurring-entry':'recurring-link'" @click="router.push('/recurring')"><span class="recurring-symbol" aria-hidden="true">↻</span><span class="grow">周期账单</span><span v-if="store.pending.length" class="recurring-count">{{ store.pending.length }} 项待确认</span><span aria-hidden="true">›</span></button>
   <div class="ledger-tools">
     <div class="segmented ledger-type-switch" aria-label="账单类型"><button :class="{ active: filter.type === 'expense' }" :aria-pressed="filter.type === 'expense'" @click="selectType('expense')">支出</button><button :class="{ active: filter.type === '' }" :aria-pressed="filter.type === ''" @click="selectType('')">全部</button><button :class="{ active: filter.type === 'income' }" :aria-pressed="filter.type === 'income'" @click="selectType('income')">收入</button></div>
-    <div class="tabs ledger-view-tabs"><button :class="{ active: tab === 'list' }" @click="tab = 'list'">明细</button><button :class="{ active: tab === 'stats' }" @click="showStats">{{ trendReturn ? '返回统计' : '统计' }}</button></div>
+    <div class="tabs ledger-view-tabs">
+      <button :class="{ active: tab === 'list' }" @click="switchTab('list')">明细</button>
+      <button :class="{ active: tab === 'calendar' }" @click="switchTab('calendar')">日历</button>
+      <button :disabled="excludedOnly" :class="{ active: tab === 'stats' }" @click="switchTab('stats')">统计</button>
+    </div>
   </div>
   <div v-if="queryError" class="panel stack compact-stack" role="alert"><p class="field-error">账单查询失败：{{ queryError }}</p><button class="secondary" @click="refresh">重试查询</button></div>
   <template v-else-if="tab === 'list'">
-    <div class="row muted ledger-list-caption"><span>{{ querying ? '正在查询…' : `共 ${entries.length} 笔` }}</span><span>按天查看 · 点击编辑</span></div>
+    <div class="row muted ledger-list-caption"><span>{{ querying ? '正在查询…' : '明细 '+entries.length+' 笔 · 统计 '+countedEntries.length+' 笔' }}</span><span>{{ sorted?'按金额':'按天' }} · 点击编辑</span></div>
     <div v-if="querying" class="empty" role="status">正在读取账单…</div>
     <template v-else>
-      <section v-for="group in visibleGroups" :key="group.date" class="ledger-day-card" :aria-label="dayLabel(group.date)">
-        <header class="ledger-day-heading"><h2>{{ dayLabel(group.date) }}</h2><div class="ledger-day-totals"><span v-if="filter.type !== 'income'">支出 ¥{{ money(group.expense) }}</span><span v-if="filter.type !== 'expense'">收入 ¥{{ money(group.income) }}</span></div></header>
-        <button v-for="entry in group.entries" :key="entry.id" class="ledger-row ledger-entry" @click="openEntry(entry)"><span class="category-symbol" aria-hidden="true">{{ categoryName(entry.categoryId).slice(0, 1) }}</span><span class="grow"><span class="ledger-entry-title">{{ entry.remark.trim() || categoryName(entry.categoryId) }}</span><span class="ledger-entry-description">{{ entry.remark.trim() ? categoryName(entry.categoryId) : '未填写备注' }}<span v-if="entry.images?.length"> · {{ entry.images.length }} 张图片</span></span></span><span class="number" :class="{ income: entry.type === 'income' }">{{ entry.type === 'income' ? '+' : filter.type === '' ? '−' : '' }}¥{{ money(entry.amountCents) }}</span></button>
+      <section v-for="group in visibleGroups" :key="group.date" class="ledger-day-card" :aria-label="sorted?'按金额排序':dayLabel(group.date)">
+        <header v-if="!sorted" class="ledger-day-heading"><h2>{{ dayLabel(group.date) }}</h2><div v-if="!excludedOnly && group.date <= store.today" class="ledger-day-totals"><span v-if="filter.type !== 'income'">支出 ¥{{ money(group.expense) }}</span><span v-if="filter.type !== 'expense'">收入 ¥{{ money(group.income) }}</span></div></header>
+        <button v-for="entry in group.entries" :key="entry.id" class="ledger-row ledger-entry" @click="openEntry(entry)">
+          <CategoryIcon :category="categoryFor(entry.categoryId)" />
+          <span class="grow">
+            <span class="ledger-entry-title">{{ entry.remark.trim() || categoryName(entry.categoryId) }}</span>
+            <span v-if="sorted || entry.remark.trim() || entry.images?.length || entry.excluded || entry.date > store.today" class="ledger-entry-description">
+              {{ [sorted ? entry.date : '', entry.remark.trim() ? categoryName(entry.categoryId) : '', entry.images?.length ? entry.images.length+' 张图片' : '', entry.excluded ? '不计入' : '', entry.date > store.today ? '未来账单':''].filter(Boolean).join(' · ') }}
+            </span>
+          </span>
+          <span class="number" :class="{ income: entry.type === 'income' }">{{ entry.type === 'income' ? '+' : filter.type === '' ? '−' : '' }}¥{{ money(entry.amountCents) }}</span>
+        </button>
       </section>
       <div v-if="!entries.length" class="empty">{{ hasActiveFilters ? '还没有符合条件的账单' : '这个月还没有支出，记下第一笔花费吧。' }}</div>
-      <button v-if="entries.length > visibleEntryCount" class="secondary full" @click="limit += 60">加载更多日期</button>
+      <button v-if="entries.length > visibleEntryCount" class="secondary full" @click="limit += 60">加载更多</button>
     </template>
   </template>
-  <template v-else>
-    <section class="panel ledger-category-stats" :aria-busy="querying">
-      <div class="row"><h2>{{ statsType === 'expense' ? '钱花在哪' : '收入来源' }}</h2><span class="muted">{{ querying ? '—' : `¥${money(statsType === 'income' ? income : expense)}` }}</span></div>
-      <div v-if="!filter.type" class="segmented ledger-stats-switch"><button :class="{ active: statsType === 'expense' }" :aria-pressed="statsType === 'expense'" @click="statsType = 'expense'">支出分类</button><button :class="{ active: statsType === 'income' }" :aria-pressed="statsType === 'income'" @click="statsType = 'income'">收入分类</button></div>
-      <p v-if="querying" class="muted">正在汇总…</p>
-      <template v-else><button v-for="item in breakdown" :key="item.categoryId" type="button" class="stat-row ledger-category-row" :aria-label="`${categoryName(item.categoryId)}，占比${(item.ratio * 100).toFixed(1)}%，${item.count}笔，总金额${money(item.sum)}元，点击查看${statsType === 'income' ? '收入' : '支出'}账单`" @click="categoryDetails(item.categoryId)"><span class="stat-label"><span class="ledger-category-name">{{ categoryName(item.categoryId) }}</span><span class="category-amount"><span>{{ (item.ratio * 100).toFixed(1) }}%</span><span>· {{ item.count }}笔</span><span>· ¥{{ money(item.sum) }}</span><span class="category-chevron" aria-hidden="true">›</span></span></span><span class="stat-bar" aria-hidden="true"><span :style="{ width: `${item.ratio * 100}%` }"></span></span></button><div v-if="!breakdown.length" class="empty">当前筛选范围内没有{{ statsType === 'income' ? '收入' : '支出' }}</div></template>
-      <p class="muted ledger-stats-caption">分类按金额从高到低；点击分类查看对应账单。</p>
-    </section>
-    <TrendPanel :filter="filter" :recent="recentPeriod" @recent="toggleRecent" @month="monthDetails" />
-  </template>
-  <div class="floating-action"><button class="primary full" @click="openEntry()">＋ 记一笔</button></div>
+  <div v-if="tab==='calendar' && !queryError">
+    <p v-if="querying" class="muted">正在读取账单…</p>
+    <ExpenseCalendar v-show="!querying" :return-day="calendarDay" :filter="filter" :rows="entries" :highlight="highlight"
+      @month="changeMonth" @add="openEntry(undefined,$event)" @edit="openEntry" @details="showDay" />
+  </div>
+  <p v-if="tab==='stats' && querying" class="muted">正在汇总…</p>
+  <LedgerStats v-if="tab==='stats' || statsOrigin" v-show="tab==='stats' && !queryError && !querying"
+    :filter="statsOrigin?.filter || filter" :recent="recentPeriod" @recent="toggleRecent" @details="jump($event)" @edit="openEntry" @calendar="calendarFromStats" />
+  <div v-if="tab!=='calendar'" class="floating-action"><button class="primary full" @click="openEntry()">＋ 记一笔</button></div>
 
   <VanPopup v-model:show="showFilter" position="bottom" round>
     <section class="sheet"><header class="page-header"><h2>筛选账单</h2><button class="icon-button" aria-label="关闭筛选" @click="showFilter = false">×</button></header><div class="stack">
-      <div class="pair"><label>开始日期<input v-model="draftFilter.from" type="date" min="1900-01-01"></label><label>结束日期<input v-model="draftFilter.to" type="date" min="1900-01-01"></label></div>
+      <div class="filter-options">
+        <button v-for="(span,name) in periods" :key="name" class="filter-option" :class="{active:draftFilter.from===span.from && draftFilter.to===span.to}" @click="Object.assign(draftFilter,span)">{{ name }}</button>
+      </div>
+      <DateField v-model="draftFilter.from" v-model:end="draftFilter.to" range label="自定义日期" />
       <div><p class="filter-label">收支类型</p><div class="segmented"><button :class="{ active: draftFilter.type === '' }" :aria-pressed="draftFilter.type === ''" @click="changeFilterType('')">全部</button><button :class="{ active: draftFilter.type === 'expense' }" :aria-pressed="draftFilter.type === 'expense'" @click="changeFilterType('expense')">支出</button><button :class="{ active: draftFilter.type === 'income' }" :aria-pressed="draftFilter.type === 'income'" @click="changeFilterType('income')">收入</button></div></div>
       <div><p class="filter-label">分类（可多选）<span class="muted">{{ draftFilter.categoryIds.length ? ` · 已选${draftFilter.categoryIds.length}个` : ' · 不限分类' }}</span></p><div class="filter-options"><button class="filter-option" :class="{ active: !draftFilter.categoryIds.length }" :aria-pressed="!draftFilter.categoryIds.length" @click="draftFilter.categoryIds = []">全部分类</button><button v-for="category in filterCategories" :key="category.id" class="filter-option" :class="{ active: draftFilter.categoryIds.includes(category.id) }" :aria-pressed="draftFilter.categoryIds.includes(category.id)" @click="toggleFilterCategory(category.id)"><span v-if="draftFilter.categoryIds.includes(category.id)" aria-hidden="true">✓ </span>{{ category.name }}{{ !draftFilter.type ? category.type === 'income' ? '（收入）' : '（支出）' : '' }}</button></div><p class="muted">多个分类匹配任意一个，与日期、金额和备注条件同时满足。</p></div>
+      <div class="filter-options">
+        <button v-for="a in amounts" :key="a.label" class="filter-option" :class="{active:draftFilter.min===a.min && draftFilter.max===a.max}" @click="draftFilter.min=a.min;draftFilter.max=a.max">{{ a.label }}</button>
+      </div>
       <div><p class="muted">单笔金额（元，包含上下限）</p><div class="pair" style="margin-top:8px"><label>最低金额<input v-model="draftFilter.min" inputmode="decimal" placeholder="不限"></label><label>最高金额<input v-model="draftFilter.max" inputmode="decimal" placeholder="不限"></label></div></div>
       <label>备注关键词<input v-model="draftFilter.keyword" maxlength="500" placeholder="例如：咖啡"></label><p v-if="filterError" class="field-error" role="alert">{{ filterError }}</p>
+      <div class="pair">
+        <label class="inline-check"><input v-model="draftFilter.photos" type="checkbox">有图片</label>
+        <label class="inline-check"><input v-model="draftFilter.blank" type="checkbox">无备注</label>
+        <label>明细排序<select v-model="draftFilter.sort"><option value="date">日期倒序</option><option value="desc">金额从高到低</option><option value="asc">金额从低到高</option></select></label>
+        <label v-if="draftFilter.type!=='income'">统计状态<select v-model="draftFilter.scope"><option value="all">全部</option><option value="included">仅计入</option><option value="excluded">仅不计入</option></select></label>
+      </div>
       <div class="pair"><button class="secondary" @click="Object.assign(draftFilter, monthFilter()); filterError = ''">重置为本月</button><button class="primary" @click="applyFilter">应用筛选</button></div>
     </div></section>
   </VanPopup>
   <VanPopup :show="!!editor" position="bottom" round :close-on-click-overlay="!submitting && !picking" @opened="focusAmount" @update:show="value => { if (!value && !submitting && !picking) editor = null }">
-    <section v-if="editor" class="sheet"><header class="page-header"><h2>{{ store.data.entries.some(e => e.id === editor?.id) ? '编辑账单' : '记一笔' }}</h2><button class="icon-button" :disabled="submitting || picking" aria-label="关闭账单编辑" @click="editor = null">×</button></header><form @submit.prevent="saveEntry()"><fieldset class="stack plain-fieldset" :disabled="submitting || picking">
+    <section v-if="editor" class="sheet"><header class="page-header"><h2>{{ isExisting ? '编辑账单' : '记一笔' }}</h2><button class="icon-button" :disabled="submitting || picking" aria-label="关闭账单编辑" @click="editor = null">×</button></header><form @submit.prevent="saveEntry()"><fieldset class="stack plain-fieldset" :disabled="submitting || picking">
       <div class="segmented"><button type="button" :disabled="submitting" :class="{ active: editor.type === 'expense' }" @click="changeType('expense')">支出</button><button type="button" :disabled="submitting" :class="{ active: editor.type === 'income' }" @click="changeType('income')">收入</button></div>
       <p v-if="occurrenceId" class="muted">原到期日 {{ store.pending.find(o => o.id === occurrenceId)?.dueDate }}；请核对实际发生日期</p>
+      <button v-if="!occurrenceId" type="button" class="text-link" @click="showTemplates=true">{{ isExisting ? '存为模板' : '常用模板 ›' }}</button>
       <label>金额（元）<input ref="amountInput" v-model="amount" :disabled="submitting || picking" inputmode="decimal" placeholder="0.00" required></label>
-      <div v-if="store.data.recent[editor.type].length" class="toolbar"><button v-for="categoryId in store.data.recent[editor.type]" :key="categoryId" type="button" class="chip" @click="editor.categoryId = categoryId">{{ categoryName(categoryId) }}</button></div>
-      <div class="pair"><label>分类<select v-model="editor.categoryId" :disabled="submitting" required><option v-if="!categories.length" value="">请先在设置中添加分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label><label>日期<input v-model="editor.date" :disabled="submitting" type="date" min="1900-01-01" required></label></div>
+      <div v-if="store.data.recent[editor.type].length" class="toolbar"><button v-for="categoryId in store.data.recent[editor.type]" :key="categoryId" type="button" class="chip" @click="editor.categoryId = categoryId"><CategoryIcon :category="categoryFor(categoryId)" /> {{ categoryName(categoryId) }}</button></div>
+      <div class="pair"><label>分类<select v-model="editor.categoryId" :disabled="submitting" required><option v-if="!categories.length" value="">请先在设置中添加分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label><DateField v-model="editor.date" label="日期" /></div>
+      <div class="pair">
+        <label>发生时间<input v-model="editor.time" type="time" step="60"></label>
+        <p v-if="isExisting" class="muted">创建时间<br>{{ localDate(new Date(editor.createdAt)) }} {{ localTime(new Date(editor.createdAt)) }}</p>
+        <p v-else-if="editor.date > store.today" class="muted">未来账单，到当天才计入统计</p>
+      </div>
       <label>备注<textarea v-model="editor.remark" :disabled="submitting" maxlength="500" rows="2" placeholder="这笔钱用在了哪里"></textarea></label>
+      <p v-if="editor.remark.length>500" class="field-error">备注共 {{ editor.remark.length }} 字，请缩短至 500 字以内。</p>
+      <div v-if="hints.length" class="hints">
+        <button v-for="hint in hints" :key="hint" type="button" class="chip" @click="editor.remark=hint">{{ hint }}</button>
+      </div>
+      <details v-if="editor.type==='expense'" :open="!!editor.excluded">
+        <summary>更多{{ editor.excluded ? ' · 不计入统计' : '' }}</summary>
+        <label class="inline-check"><input v-model="editor.excluded" type="checkbox">不计入支出统计</label>
+        <p v-if="editor.excluded" class="muted">仍保留在明细和导出中，不计入支出金额和笔数。</p>
+      </details>
       <AttachmentEditor v-model="editorImages" :max="9" @busy="picking = $event" />
       <p v-if="formError" class="field-error" role="alert">{{ formError }}</p><VanButton native-type="submit" type="primary" block round :loading="submitting">保存账单</VanButton>
       <button type="button" class="secondary full" :disabled="submitting || picking" @click="saveEntry(true)">保存并再记一笔</button>
-      <button v-if="store.data.entries.some(e => e.id === editor?.id)" type="button" class="secondary full" :disabled="submitting || picking" @click="copyEntry">复制为新账单（不复制图片）</button>
-      <button v-if="store.data.entries.some(e => e.id === editor?.id)" type="button" class="danger" :disabled="submitting" @click="removeEntry">删除这笔账单</button>
+      <button v-if="isExisting" type="button" class="secondary full" :disabled="submitting || picking" @click="copyEntry">复制为新账单（不复制图片）</button>
+      <button v-if="isExisting" type="button" class="danger" :disabled="submitting" @click="removeEntry">删除这笔账单</button>
     </fieldset></form></section>
   </VanPopup>
+  <TemplateSheet v-if="editor && showTemplates" :source="editor" :amount="amount" :create-only="isExisting" @close="showTemplates=false" @use="useTemplate" />
 </template>
 
 <style scoped>
@@ -266,37 +395,45 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
   font-size: 18px;
   line-height: 1.1;
 }
-.ledger-month-control {
-  position: relative;
+.month-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 14px;
+  gap: 4px;
+}
+.month-controls > button {
+  min-width: 30px;
+  min-height: 40px;
+  font-size: 22px;
+}
+.month-controls > .text-link { font-size: 14px; }
+.today-total {
+  text-align: left;
+  padding: 0;
+}
+.recurring-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  margin-top: 0;
+  gap: 8px;
+  min-height: 42px;
+  margin: 3px 0 6px;
+  color: var(--muted);
   font-size: 13px;
-  line-height: 20px;
+}
+.hints {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+}
+.hints .chip {
+  flex: none;
   white-space: nowrap;
+  max-width: 75%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.ledger-month-chevron {
-  display: block;
-  flex-shrink: 0;
-  width: 12px;
-  height: 12px;
-}
-.ledger-month-control input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  opacity: 0;
-  cursor: pointer;
-}
-.ledger-month-control:focus-within {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
-  border-radius: 6px;
-}
+.ledger-filter-chips .chip { overflow-wrap: anywhere; }
 .ledger-filter-chips {
   margin-bottom: 8px;
 }
@@ -330,7 +467,7 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
   gap: 12px;
   border-top: 1px solid var(--line);
 }
-.summary-metrics > div + div {
+.summary-metrics > :first-child + div {
   padding-left: 14px;
   border-left: 1px solid var(--line);
 }
@@ -381,7 +518,7 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
 .ledger-type-switch {
   flex: 1;
   gap: 4px;
-  min-width: 185px;
+  min-width: 156px;
   padding: 3px;
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -389,7 +526,7 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
 }
 .ledger-type-switch button {
   min-height: 40px;
-  padding: 7px 10px;
+  padding: 7px 6px;
   border: 0;
   background: transparent;
 }
@@ -399,7 +536,7 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
 }
 .ledger-view-tabs {
   flex-shrink: 0;
-  gap: 16px;
+  gap: 10px;
   margin-bottom: 0;
   border-bottom: 0;
 }
@@ -470,58 +607,5 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
   font-size: 16px;
   font-weight: 600;
   overflow-wrap: anywhere;
-}
-.ledger-category-stats {
-  margin-top: 16px;
-}
-.ledger-category-row {
-  display: block;
-  width: 100%;
-  min-height: 44px;
-  padding: 4px 0;
-  border-radius: 8px;
-  text-align: left;
-}
-.ledger-category-row > .stat-bar {
-  display: block;
-}
-.ledger-category-row:active {
-  background: var(--soft);
-}
-.ledger-category-row:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 4px;
-}
-.ledger-category-row .stat-label {
-  align-items: flex-start;
-  gap: 8px;
-}
-.ledger-category-name {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.category-amount {
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  max-width: 78%;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
-}
-.category-amount > span {
-  white-space: nowrap;
-}
-.category-chevron {
-  color: var(--muted);
-  font-size: 18px;
-  line-height: 1;
-}
-.ledger-stats-switch {
-  margin-top: 14px;
-}
-.ledger-stats-caption {
-  margin-top: 18px;
 }
 </style>

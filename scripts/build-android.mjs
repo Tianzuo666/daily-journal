@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +12,8 @@ const signingFile = join(signingHome, 'debug.keystore')
 const buildEnv = { ...process.env }
 const javaHome = buildEnv.JAVA_HOME || 'D:\\appBox\\Java\\jdk-21'
 const sdkHome = buildEnv.ANDROID_HOME || buildEnv.ANDROID_SDK_ROOT || 'D:\\appBox\\Android\\Sdk'
-const apkPath = join(androidRoot, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk')
+const apkDir = join(androidRoot, 'app', 'build', 'outputs', 'apk')
+const apkPath = join(apkDir, 'debug', 'app-debug.apk')
 
 // 只检查文件是否存在，不读取密钥内容；原签名丢失时禁止生成另一份密钥继续打包。
 function requireFile(path, message) {
@@ -57,7 +58,13 @@ try {
   // Windows 批处理通过 cmd 启动；路径通过 cwd/环境传递，不拼入 shell 命令。
   runStage('2/2 生成 Debug APK', buildEnv.ComSpec || 'cmd.exe', ['/d', '/c', 'gradlew.bat', '--no-daemon', ':app:assembleDebug'], androidRoot)
   requireFile(apkPath, '构建结束但未找到 APK，请检查 Gradle 输出')
-  console.log(`\n打包完成：\n${apkPath}`)
+  // 按 Gradle 实际打出的版本命名副本，保留原包，不修改项目版本。
+  const metadata = JSON.parse(readFileSync(join(apkDir, 'debug', 'output-metadata.json'), 'utf8'))
+  const version = metadata.elements.find(item => item.outputFile === 'app-debug.apk')?.versionName
+  if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error(`未识别到 APK 版本，原包位于 ${apkPath}`)
+  const namedApk = join(apkDir, `日常记-v${version}.apk`)
+  copyFileSync(apkPath, namedApk)
+  console.log(`\n打包完成：\n${namedApk}`)
 } catch (error) {
   console.error(`\n${error instanceof Error ? error.message : String(error)}`)
   process.exitCode ||= 1

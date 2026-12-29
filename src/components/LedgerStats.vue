@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AutoLoad from './AutoLoad.vue'
 import { computed, ref, watch } from 'vue'
 import { counted, filterEntries, money, refineEntries, type Entry, type LedgerFilter, type EntryType } from '../domain'
 import { colorFor } from '../categoryStyle'
@@ -14,6 +15,9 @@ const emit = defineEmits<{
 }>()
 const store = useJournal(), type = ref<EntryType>(props.filter.type || 'expense'), compare = ref(false)
 watch(() => props.filter.type, value => { type.value = value || 'expense' })
+const categoryLimit = ref(40)
+watch([() => props.filter, type, compare], () => { categoryLimit.value = 40 }, { deep: true })
+const categoryMap = computed(() => new Map(store.data.categories.map(c => [c.id, c])))
 const expense = computed(() => type.value === 'expense')
 const label = computed(() => expense.value ? '支出' : '收入')
 const prior = computed(() => priorSpan(props.filter,store.today))
@@ -45,7 +49,7 @@ const categories = computed(() => {
       groups.set(e.categoryId, item)
     }
   }
-  return [...groups].map(([id, g]) => ({ ...g, id, category:store.data.categories.find(c => c.id===id),
+  return [...groups].map(([id, g]) => ({ ...g, id, category:categoryMap.value.get(id),
     delta:g.total-g.old, ratio:stats.value.total ? g.total*100/stats.value.total : 0 }))
     .filter(g => comparing.value || g.count)
     .sort((a,b) => comparing.value ? Math.abs(b.delta)-Math.abs(a.delta) : b.total-a.total)
@@ -87,7 +91,7 @@ function details(extra: Partial<LedgerFilter> = {}) {
         <span v-else class="muted">选择自然月可对比上期</span>
       </div>
       <p v-if="comparing && summary" class="insight">{{ summary }}</p>
-      <div v-for="item in categories" :key="item.id" class="breakdown">
+      <div v-for="item in categories.slice(0, categoryLimit)" :key="item.id" class="breakdown">
         <button class="row full" @click="details({categoryIds:[item.id]})">
           <CategoryIcon :category="item.category" />
           <span class="grow">{{ item.category?.name }}</span>
@@ -99,6 +103,7 @@ function details(extra: Partial<LedgerFilter> = {}) {
         </div>
         <div v-else class="stat-bar"><span :style="{ width: item.ratio+'%', background:colorFor(item.category) }"></span></div>
       </div>
+      <AutoLoad :finished="!(categories.length > categoryLimit)" @load="categoryLimit += 40" />
       <p v-if="!categories.length" class="muted">没有符合条件的{{ label }}</p>
     </details>
     <details class="panel">

@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import AutoLoad from './AutoLoad.vue'
+import BackButton from './BackButton.vue'
+import CategoryGrid from './CategoryGrid.vue'
+import SelectField from './SelectField.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Popup as VanPopup, showConfirmDialog } from 'vant'
 import Sortable from 'sortablejs'
@@ -9,7 +13,7 @@ import CategoryIcon from './CategoryIcon.vue'
 const props = defineProps<{ source: Entry; amount: string; createOnly: boolean }>()
 const emit = defineEmits<{ close: []; use: [item: BillTemplate] }>()
 const store = useJournal(), form = ref<BillTemplate>(), price = ref(''), error = ref(''), busy = ref(false)
-const list = ref<HTMLElement>()
+const list = ref<HTMLElement>(), templateLimit = ref(40)
 const categories = computed(() => store.data.categories.filter(c => c.type === form.value?.type).sort((a,b) => a.position - b.position))
 // 复制所需字段，避免将图片、日期或周期关联带入模板。
 function edit(item?: BillTemplate) {
@@ -42,7 +46,8 @@ watch(list, (element, _, onCleanup) => {
       const ids = [...element.children].map(el => (el as HTMLElement).dataset.id!)
       event.item.remove()
       element.insertBefore(event.item, element.children[event.oldIndex ?? 0] ?? null)
-      await perform(() => store.reorderTemplates(ids))
+      const all = store.data.templates.map(t => t.id)
+      await perform(() => store.reorderTemplates([...ids, ...all.filter(id => !ids.includes(id))]))
     },
   })
   onCleanup(() => sortable.destroy())
@@ -80,13 +85,13 @@ async function remove(item: BillTemplate) {
 <template>
   <VanPopup :show="true" teleport="body" round position="bottom" :close-on-click-overlay="!busy" @click-overlay="close">
     <section class="sheet stack">
-      <div class="row"><h2>{{ form ? '编辑模板' : '常用模板' }}</h2><button type="button" class="icon-button" aria-label="返回" @click="close">×</button></div>
+      <div class="row subpage-header"><BackButton :disabled="busy" @click="close" /><h2>{{ form ? '编辑模板' : '常用模板' }}</h2></div>
       <form v-if="form" class="stack" @submit.prevent="save">
         <label>模板名称<input v-model="form.name" required maxlength="20"></label>
-        <div class="pair">
-          <label>类型<select v-model="form.type" @change="form.categoryId = categories[0]?.id || ''"><option value="expense">支出</option><option value="income">收入</option></select></label>
-          <label>分类<select v-model="form.categoryId" required><option v-for="c in categories" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
-        </div>
+        <fieldset class="plain-fieldset stack" :disabled="busy">
+          <SelectField v-model="form.type" label="类型" :disabled="busy" :options="[{'value':'expense','text':'支出'},{'value':'income','text':'收入'}]"  @update:model-value="form.categoryId = store.data.categories.filter(c => c.type === $event).sort((a,b) => a.position-b.position)[0]?.id || ''" />
+          <CategoryGrid :key="form.type" v-model="form.categoryId" :type="form.type" />
+        </fieldset>
         <label>金额（元）<input v-model="price" inputmode="decimal" placeholder="留空则每次填写"></label>
         <label>备注<textarea v-model="form.remark" maxlength="500" rows="2"></textarea></label>
         <button type="submit" class="primary" :disabled="busy">保存模板</button>
@@ -94,7 +99,7 @@ async function remove(item: BillTemplate) {
       <template v-else>
         <p class="muted">点击填入账单，保存后才入账。拖动手柄调整顺序。</p>
         <div ref="list">
-          <div v-for="t in store.data.templates" :key="t.id" :data-id="t.id" class="template-row">
+          <div v-for="t in store.data.templates.slice(0, templateLimit)" :key="t.id" :data-id="t.id" class="template-row">
             <button class="template-drag" aria-label="拖动排序">⠿</button>
             <button class="grow" :disabled="busy" @click="choose(t)">
               <CategoryIcon :category="store.data.categories.find(c => c.id === t.categoryId)" />
@@ -104,6 +109,7 @@ async function remove(item: BillTemplate) {
             <button class="danger" :disabled="busy" @click="remove(t)">删除</button>
           </div>
         </div>
+        <AutoLoad :finished="!(store.data.templates.length > templateLimit)" @load="templateLimit += 40" />
         <button class="primary" :disabled="busy" @click="edit()">＋ 新建模板</button>
       </template>
       <p v-if="error" role="alert" class="field-error">{{ error }}</p>

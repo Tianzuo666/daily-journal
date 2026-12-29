@@ -1,6 +1,10 @@
 <script setup lang="ts">
+import AutoLoad from '../components/AutoLoad.vue'
+import { Search as VanSearch, Checkbox as VanCheckbox } from 'vant'
+import CategoryGrid from '../components/CategoryGrid.vue'
+import SelectField from '../components/SelectField.vue'
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { Button as VanButton, Popup as VanPopup, showConfirmDialog } from 'vant'
+import { Switch as VanSwitch, Button as VanButton, Popup as VanPopup, showConfirmDialog } from 'vant'
 import { useJournal, clone, errorMessage } from '../stores/journal'
 import { amountText, cents, groupEntriesByDay, id, localDate, money, monthBounds, monthFilter, validateFilter, validDate, type Entry, type LedgerFilter, type EntryDayGroup, type EntryType, type BillTemplate, counted, localTime, filterEntries } from '../domain'
 import { findEntries } from '../data/database'
@@ -13,6 +17,7 @@ import ExpenseCalendar from '../components/ExpenseCalendar.vue'
 import TemplateSheet from '../components/TemplateSheet.vue'
 import CategoryIcon from '../components/CategoryIcon.vue'
 import DateField from '../components/DateField.vue'
+import TimeField from '../components/TimeField.vue'
 
 defineOptions({ name: 'LedgerView' })
 const store = useJournal(), filter = ref(monthFilter()), draftFilter = reactive(monthFilter())
@@ -37,10 +42,12 @@ const defaultRange = computed(() => monthBounds(store.today.slice(0, 7)))
 const hasDetailFilters = computed(() => !!(filter.value.photos || filter.value.blank || sorted.value || filter.value.scope && filter.value.scope !== 'all' || filter.value.categoryIds.length || filter.value.min.trim() || filter.value.max.trim() || filter.value.keyword.trim()))
 const hasActiveFilters = computed(() => filter.value.from !== defaultRange.value.from || filter.value.to !== defaultRange.value.to || filter.value.type !== 'expense' || hasDetailFilters.value)
 const filterCategories = computed(() => store.data.categories.filter(c => !draftFilter.type || c.type === draftFilter.type).sort((a, b) => a.type.localeCompare(b.type) || a.position - b.position))
+const categoryKeyword = ref(''), filterCategoryLimit = ref(40)
+const matchingFilterCategories = computed(() => filterCategories.value.filter(c => c.name.toLocaleLowerCase().includes(categoryKeyword.value.trim().toLocaleLowerCase())))
+watch([categoryKeyword, () => draftFilter.type], () => { filterCategoryLimit.value = 40 })
 const entries = ref<Entry[]>([]), querying = ref(false), queryError = ref(''), limit = ref(60)
 const editor = ref<Entry | null>(null), amount = ref(''), formError = ref(''), submitting = ref(false)
 const editorImages = computed({ get: () => editor.value?.images ?? [], set: images => { if (editor.value) editor.value.images = images } })
-const categories = computed(() => store.data.categories.filter(c => c.type === editor.value?.type).sort((a, b) => a.position - b.position))
 let queryId = 0
 async function refresh() {
   const request = ++queryId
@@ -58,11 +65,16 @@ const countedEntries = computed(() => entries.value.filter(e => counted(e,store.
 const income = computed(() => sum(countedEntries.value.filter(e => e.type === 'income')))
 const expense = computed(() => sum(countedEntries.value.filter(e => e.type === 'expense')))
 const dailyGroups = computed(() => groupEntriesByDay(entries.value, store.today))
-// 以整天为单位加载，跨过条数门槛时也展示完整一天，保证日小计与所见账单一致。
+// 按实际条数分批，单日大量账单也不突破上限；日小计仍取当天完整筛选结果。
 const visibleGroups = computed(() => {
   if (sorted.value) return [{date: '', entries: entries.value.slice(0, limit.value), income: 0, expense: 0}]
   const groups: EntryDayGroup[] = []; let count = 0
-  for (const group of dailyGroups.value) { if (count >= limit.value) break; groups.push(group); count += group.entries.length }
+  for (const group of dailyGroups.value) {
+    if (count >= limit.value) break
+    const shown = group.entries.slice(0, limit.value - count)
+    groups.push({ ...group, entries: shown })
+    count += shown.length
+  }
   return groups
 })
 const visibleEntryCount = computed(() => visibleGroups.value.reduce((sum, group) => sum + group.entries.length, 0))
@@ -135,7 +147,7 @@ function clearChip(change: Partial<LedgerFilter>) {
   filter.value = { ...filter.value, ...change }
 }
 // 编辑筛选只改临时值，应用后同步明细、日历和统计。
-function openFilter() { Object.assign(draftFilter, clone(filter.value)); filterError.value = ''; showFilter.value = true }
+function openFilter() { categoryKeyword.value = ''; filterCategoryLimit.value = 40; Object.assign(draftFilter, clone(filter.value)); filterError.value = ''; showFilter.value = true }
 // 切换收支类型只清除不适用的已选分类；空数组表示不限分类。
 function changeFilterType(type: LedgerFilter['type']) {
   draftFilter.type = type
@@ -146,6 +158,15 @@ function changeFilterType(type: LedgerFilter['type']) {
 function selectType(type: LedgerFilter['type']) {
   const categoryIds = filter.value.categoryIds.filter(categoryId => store.data.categories.some(c => c.id === categoryId && (!type || c.type === type)))
   clearChip({type, categoryIds, scope: type === 'income' ? 'all' : filter.value.scope})
+}
+// 月份圆点只看当月是否有未删除的账单，不受明细筛选和统计状态影响。
+function billMonths(year: number) {
+  const months = new Set<string>()
+  const prefix = `${year}-`
+  for (const entry of store.data.entries) {
+    if (!entry.deletedAt && entry.date.startsWith(prefix)) months.add(entry.date.slice(0, 7))
+  }
+  return months
 }
 // 选择月份切换至自然月，保留分类等其他筛选，清除旧趋势的返回状态。
 function changeMonth(month: string) {
@@ -159,6 +180,7 @@ function dayLabel(date: string) {
   const year = date.slice(0, 4) !== store.today.slice(0, 4) ? `${Number(date.slice(0, 4))}年` : ''
   return `${label}${year}${Number(date.slice(5, 7))}月${Number(date.slice(8))}日`
 }
+const weekdayLabel = (date: string) => '周' + '日一二三四五六'[new Date(date + 'T12:00:00').getDay()]
 function toggleFilterCategory(categoryId: string) {
   draftFilter.categoryIds = draftFilter.categoryIds.includes(categoryId) ? draftFilter.categoryIds.filter(value => value !== categoryId) : [...draftFilter.categoryIds, categoryId]
 }
@@ -252,8 +274,8 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
     <div class="grow">
       <h1>我的账单</h1>
       <div class="month-controls">
-        <button v-if="selectedMonth" aria-label="上个月" :disabled="selectedMonth === '1900-01'" @click="changeMonth(offsetMonth(selectedMonth,-1))">‹</button>
-        <DateField month :model-value="selectedMonth || filter.from.slice(0,7)" @update:model-value="changeMonth">{{ monthLabel }}</DateField>
+        <button v-if="selectedMonth" aria-label="上个月" :disabled="selectedMonth <= '2026-01'" @click="changeMonth(offsetMonth(selectedMonth,-1))">‹</button>
+        <DateField month :model-value="selectedMonth || filter.from.slice(0,7)" :marked-months="billMonths" @update:model-value="changeMonth">{{ monthLabel }}</DateField>
         <button v-if="selectedMonth" aria-label="下个月" :disabled="selectedMonth === '9999-12'" @click="changeMonth(offsetMonth(selectedMonth,1))">›</button>
         <button v-if="selectedMonth !== store.today.slice(0,7)" class="text-link" @click="changeMonth(store.today.slice(0,7))">本月</button>
       </div>
@@ -299,21 +321,35 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
     <div class="row muted ledger-list-caption"><span>{{ querying ? '正在查询…' : '明细 '+entries.length+' 笔 · 统计 '+countedEntries.length+' 笔' }}</span><span>{{ sorted?'按金额':'按天' }} · 点击编辑</span></div>
     <div v-if="querying" class="empty" role="status">正在读取账单…</div>
     <template v-else>
-      <section v-for="group in visibleGroups" :key="group.date" class="ledger-day-card" :aria-label="sorted?'按金额排序':dayLabel(group.date)">
-        <header v-if="!sorted" class="ledger-day-heading"><h2>{{ dayLabel(group.date) }}</h2><div v-if="!excludedOnly && group.date <= store.today" class="ledger-day-totals"><span v-if="filter.type !== 'income'">支出 ¥{{ money(group.expense) }}</span><span v-if="filter.type !== 'expense'">收入 ¥{{ money(group.income) }}</span></div></header>
+      <section v-for="group in visibleGroups" :key="group.date" class="ledger-day-card"
+        :aria-label="sorted ? '按金额排序' : undefined" :aria-labelledby="sorted ? undefined : 'ledger-day-' + group.date">
+        <header v-if="!sorted" class="ledger-day-heading">
+          <h2 :id="'ledger-day-' + group.date">
+            <span>{{ dayLabel(group.date) }}</span>
+            <span class="ledger-weekday">{{ weekdayLabel(group.date) }}</span>
+          </h2>
+          <div v-if="!excludedOnly && group.date <= store.today" class="ledger-day-totals"><span v-if="filter.type !== 'income'">支出 ¥{{ money(group.expense) }}</span><span v-if="filter.type !== 'expense'">收入 ¥{{ money(group.income) }}</span></div>
+        </header>
         <button v-for="entry in group.entries" :key="entry.id" class="ledger-row ledger-entry" @click="openEntry(entry)">
           <CategoryIcon :category="categoryFor(entry.categoryId)" />
           <span class="grow">
-            <span class="ledger-entry-title">{{ entry.remark.trim() || categoryName(entry.categoryId) }}</span>
-            <span v-if="sorted || entry.remark.trim() || entry.images?.length || entry.excluded || entry.date > store.today" class="ledger-entry-description">
-              {{ [sorted ? entry.date : '', entry.remark.trim() ? categoryName(entry.categoryId) : '', entry.images?.length ? entry.images.length+' 张图片' : '', entry.excluded ? '不计入' : '', entry.date > store.today ? '未来账单':''].filter(Boolean).join(' · ') }}
+            <span class="ledger-line">
+              <span class="ledger-category">{{ categoryName(entry.categoryId) }}</span>
+              <time v-if="entry.time" :datetime="entry.time">{{ entry.time }}</time>
+              <span v-if="sorted || entry.images?.length || entry.excluded || entry.date > store.today" class="ledger-meta">
+                {{ [sorted ? entry.date : '', entry.images?.length ? entry.images.length+' 张图片' : '', entry.excluded ? '不计入' : '', entry.date > store.today ? '未来账单':''].filter(Boolean).join(' · ') }}
+              </span>
+              <span class="number" :class="{ income: entry.type === 'income' }">
+                {{ entry.type === 'income' ? '+' : filter.type === '' ? '−' : '' }}¥{{ money(entry.amountCents) }}
+              </span>
             </span>
+            <span v-if="entry.remark.trim()" class="ledger-remark">{{ entry.remark.trim() }}</span>
           </span>
-          <span class="number" :class="{ income: entry.type === 'income' }">{{ entry.type === 'income' ? '+' : filter.type === '' ? '−' : '' }}¥{{ money(entry.amountCents) }}</span>
         </button>
       </section>
       <div v-if="!entries.length" class="empty">{{ hasActiveFilters ? '还没有符合条件的账单' : '这个月还没有支出，记下第一笔花费吧。' }}</div>
-      <button v-if="entries.length > visibleEntryCount" class="secondary full" @click="limit += 60">加载更多</button>
+      <p v-if="!sorted && entries.length > visibleEntryCount" class="muted">日小计包含当天尚未加载的账单。</p>
+      <AutoLoad :finished="!(entries.length > visibleEntryCount)" :disabled="querying || !!queryError" @load="limit += 60" />
     </template>
   </template>
   <div v-if="tab==='calendar' && !queryError">
@@ -333,34 +369,34 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
       </div>
       <DateField v-model="draftFilter.from" v-model:end="draftFilter.to" range label="自定义日期" />
       <div><p class="filter-label">收支类型</p><div class="segmented"><button :class="{ active: draftFilter.type === '' }" :aria-pressed="draftFilter.type === ''" @click="changeFilterType('')">全部</button><button :class="{ active: draftFilter.type === 'expense' }" :aria-pressed="draftFilter.type === 'expense'" @click="changeFilterType('expense')">支出</button><button :class="{ active: draftFilter.type === 'income' }" :aria-pressed="draftFilter.type === 'income'" @click="changeFilterType('income')">收入</button></div></div>
-      <div><p class="filter-label">分类（可多选）<span class="muted">{{ draftFilter.categoryIds.length ? ` · 已选${draftFilter.categoryIds.length}个` : ' · 不限分类' }}</span></p><div class="filter-options"><button class="filter-option" :class="{ active: !draftFilter.categoryIds.length }" :aria-pressed="!draftFilter.categoryIds.length" @click="draftFilter.categoryIds = []">全部分类</button><button v-for="category in filterCategories" :key="category.id" class="filter-option" :class="{ active: draftFilter.categoryIds.includes(category.id) }" :aria-pressed="draftFilter.categoryIds.includes(category.id)" @click="toggleFilterCategory(category.id)"><span v-if="draftFilter.categoryIds.includes(category.id)" aria-hidden="true">✓ </span>{{ category.name }}{{ !draftFilter.type ? category.type === 'income' ? '（收入）' : '（支出）' : '' }}</button></div><p class="muted">多个分类匹配任意一个，与日期、金额和备注条件同时满足。</p></div>
+      <div><p class="filter-label">分类（可多选）<span class="muted">{{ draftFilter.categoryIds.length ? ` · 已选${draftFilter.categoryIds.length}个` : ' · 不限分类' }}</span></p><VanSearch v-if="filterCategories.length > 40" v-model="categoryKeyword" placeholder="搜索分类" aria-label="搜索账单分类" /><div class="filter-options"><button class="filter-option" :class="{ active: !draftFilter.categoryIds.length }" :aria-pressed="!draftFilter.categoryIds.length" @click="draftFilter.categoryIds = []">全部分类</button><button v-for="category in matchingFilterCategories.slice(0, filterCategoryLimit)" :key="category.id" class="filter-option" :class="{ active: draftFilter.categoryIds.includes(category.id) }" :aria-pressed="draftFilter.categoryIds.includes(category.id)" @click="toggleFilterCategory(category.id)"><span v-if="draftFilter.categoryIds.includes(category.id)" aria-hidden="true">✓ </span>{{ category.name }}{{ !draftFilter.type ? category.type === 'income' ? '（收入）' : '（支出）' : '' }}</button></div><AutoLoad :finished="!(matchingFilterCategories.length > filterCategoryLimit)" @load="filterCategoryLimit += 40" /><p class="muted">多个分类匹配任意一个，与日期、金额和备注条件同时满足。</p></div>
       <div class="filter-options">
         <button v-for="a in amounts" :key="a.label" class="filter-option" :class="{active:draftFilter.min===a.min && draftFilter.max===a.max}" @click="draftFilter.min=a.min;draftFilter.max=a.max">{{ a.label }}</button>
       </div>
       <div><p class="muted">单笔金额（元，包含上下限）</p><div class="pair" style="margin-top:8px"><label>最低金额<input v-model="draftFilter.min" inputmode="decimal" placeholder="不限"></label><label>最高金额<input v-model="draftFilter.max" inputmode="decimal" placeholder="不限"></label></div></div>
       <label>备注关键词<input v-model="draftFilter.keyword" maxlength="500" placeholder="例如：咖啡"></label><p v-if="filterError" class="field-error" role="alert">{{ filterError }}</p>
       <div class="pair">
-        <label class="inline-check"><input v-model="draftFilter.photos" type="checkbox">有图片</label>
-        <label class="inline-check"><input v-model="draftFilter.blank" type="checkbox">无备注</label>
-        <label>明细排序<select v-model="draftFilter.sort"><option value="date">日期倒序</option><option value="desc">金额从高到低</option><option value="asc">金额从低到高</option></select></label>
-        <label v-if="draftFilter.type!=='income'">统计状态<select v-model="draftFilter.scope"><option value="all">全部</option><option value="included">仅计入</option><option value="excluded">仅不计入</option></select></label>
+        <VanCheckbox v-model="draftFilter.photos" shape="square">有图片</VanCheckbox>
+        <VanCheckbox v-model="draftFilter.blank" shape="square">无备注</VanCheckbox>
+        <SelectField v-model="draftFilter.sort" label="明细排序" :options="[{'value':'date','text':'日期倒序'},{'value':'desc','text':'金额从高到低'},{'value':'asc','text':'金额从低到高'}]"  />
+        <SelectField v-if="draftFilter.type !== 'income'" v-model="draftFilter.scope" label="统计状态" :options="[{text:'全部',value:'all'},{text:'仅计入',value:'included'},{text:'仅不计入',value:'excluded'}]" />
       </div>
       <div class="pair"><button class="secondary" @click="Object.assign(draftFilter, monthFilter()); filterError = ''">重置为本月</button><button class="primary" @click="applyFilter">应用筛选</button></div>
     </div></section>
   </VanPopup>
   <VanPopup :show="!!editor" position="bottom" round :close-on-click-overlay="!submitting && !picking" @opened="focusAmount" @update:show="value => { if (!value && !submitting && !picking) editor = null }">
-    <section v-if="editor" class="sheet"><header class="page-header"><h2>{{ isExisting ? '编辑账单' : '记一笔' }}</h2><button class="icon-button" :disabled="submitting || picking" aria-label="关闭账单编辑" @click="editor = null">×</button></header><form @submit.prevent="saveEntry()"><fieldset class="stack plain-fieldset" :disabled="submitting || picking">
+    <section v-if="editor" class="sheet entry-editor"><header class="page-header"><h2>{{ isExisting ? '编辑账单' : '记一笔' }}</h2><button class="icon-button" :disabled="submitting || picking" aria-label="关闭账单编辑" @click="editor = null">×</button></header><form class="entry-editor-form" @submit.prevent="saveEntry()"><fieldset class="stack plain-fieldset entry-editor-content" :disabled="submitting || picking">
       <div class="segmented"><button type="button" :disabled="submitting" :class="{ active: editor.type === 'expense' }" @click="changeType('expense')">支出</button><button type="button" :disabled="submitting" :class="{ active: editor.type === 'income' }" @click="changeType('income')">收入</button></div>
       <p v-if="occurrenceId" class="muted">原到期日 {{ store.pending.find(o => o.id === occurrenceId)?.dueDate }}；请核对实际发生日期</p>
-      <button v-if="!occurrenceId" type="button" class="text-link" @click="showTemplates=true">{{ isExisting ? '存为模板' : '常用模板 ›' }}</button>
-      <label>金额（元）<input ref="amountInput" v-model="amount" :disabled="submitting || picking" inputmode="decimal" placeholder="0.00" required></label>
-      <div v-if="store.data.recent[editor.type].length" class="toolbar"><button v-for="categoryId in store.data.recent[editor.type]" :key="categoryId" type="button" class="chip" @click="editor.categoryId = categoryId"><CategoryIcon :category="categoryFor(categoryId)" /> {{ categoryName(categoryId) }}</button></div>
-      <div class="pair"><label>分类<select v-model="editor.categoryId" :disabled="submitting" required><option v-if="!categories.length" value="">请先在设置中添加分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option></select></label><DateField v-model="editor.date" label="日期" /></div>
+      <button v-if="!occurrenceId" type="button" @click="showTemplates=true">{{ isExisting ? '存为模板' : '常用模板 ›' }}</button>
+      <label>金额（元）<input ref="amountInput" v-model="amount" :disabled="submitting || picking" inputmode="decimal" enterkeyhint="done" placeholder="0.00" required></label>
+      <CategoryGrid :key="editor.type" v-model="editor.categoryId" :type="editor.type" />
       <div class="pair">
-        <label>发生时间<input v-model="editor.time" type="time" step="60"></label>
-        <p v-if="isExisting" class="muted">创建时间<br>{{ localDate(new Date(editor.createdAt)) }} {{ localTime(new Date(editor.createdAt)) }}</p>
-        <p v-else-if="editor.date > store.today" class="muted">未来账单，到当天才计入统计</p>
+        <DateField v-model="editor.date" label="日期" />
+        <TimeField v-model="editor.time" />
       </div>
+      <p v-if="isExisting" class="muted">创建时间 {{ localDate(new Date(editor.createdAt)) }} {{ localTime(new Date(editor.createdAt)) }}</p>
+      <p v-else-if="editor.date > store.today" class="muted">未来账单，到当天才计入统计</p>
       <label>备注<textarea v-model="editor.remark" :disabled="submitting" maxlength="500" rows="2" placeholder="这笔钱用在了哪里"></textarea></label>
       <p v-if="editor.remark.length>500" class="field-error">备注共 {{ editor.remark.length }} 字，请缩短至 500 字以内。</p>
       <div v-if="hints.length" class="hints">
@@ -368,20 +404,71 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
       </div>
       <details v-if="editor.type==='expense'" :open="!!editor.excluded">
         <summary>更多{{ editor.excluded ? ' · 不计入统计' : '' }}</summary>
-        <label class="inline-check"><input v-model="editor.excluded" type="checkbox">不计入支出统计</label>
+        <div class="row"><span>不计入支出统计</span><VanSwitch v-model="editor.excluded" size="22" :disabled="submitting || picking" aria-label="不计入支出统计" /></div>
         <p v-if="editor.excluded" class="muted">仍保留在明细和导出中，不计入支出金额和笔数。</p>
       </details>
       <AttachmentEditor v-model="editorImages" :max="9" @busy="picking = $event" />
-      <p v-if="formError" class="field-error" role="alert">{{ formError }}</p><VanButton native-type="submit" type="primary" block round :loading="submitting">保存账单</VanButton>
-      <button type="button" class="secondary full" :disabled="submitting || picking" @click="saveEntry(true)">保存并再记一笔</button>
+
       <button v-if="isExisting" type="button" class="secondary full" :disabled="submitting || picking" @click="copyEntry">复制为新账单（不复制图片）</button>
       <button v-if="isExisting" type="button" class="danger" :disabled="submitting" @click="removeEntry">删除这笔账单</button>
-    </fieldset></form></section>
+    </fieldset>
+      <footer class="entry-editor-footer">
+        <p v-if="formError" class="field-error" role="alert">{{ formError }}</p>
+        <div class="entry-save-actions">
+          <button type="button" class="secondary" :disabled="submitting || picking" @click="saveEntry(true)">保存再记</button>
+          <VanButton native-type="submit" type="primary" block round :disabled="submitting || picking" :loading="submitting">保存账单</VanButton>
+        </div>
+      </footer>
+    </form></section>
   </VanPopup>
   <TemplateSheet v-if="editor && showTemplates" :source="editor" :amount="amount" :create-only="isExisting" @close="showTemplates=false" @use="useTemplate" />
 </template>
 
 <style scoped>
+/* 录入内容独立滚动，键盘缩小视口时仍保留底部保存入口。 */
+.entry-editor {
+  display: flex;
+  flex-direction: column;
+  height: min(760px, 88dvh);
+  padding: 16px 20px 0;
+  overflow: hidden;
+}
+.entry-editor > .page-header { flex: none; margin-bottom: 12px; }
+.entry-editor-form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.entry-editor-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  align-content: start;
+  padding-bottom: 16px;
+}
+.entry-editor-content::-webkit-scrollbar { display: none; }
+.entry-editor-footer {
+  flex: none;
+  padding: 12px 0 max(12px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+.entry-editor-footer .field-error { margin-bottom: 8px; }
+.entry-save-actions {
+  display: grid;
+  grid-template-columns: 1fr 1.6fr;
+  align-items: stretch;
+  gap: 10px;
+}
+.entry-save-actions :deep(.van-button--primary) {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--onAction);
+}
+
 .ledger-header {
   margin-bottom: 12px;
 }
@@ -564,8 +651,18 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
   border-bottom: 1px solid var(--line);
 }
 .ledger-day-heading h2 {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 8px;
   font-size: 14px;
   font-weight: 600;
+}
+.ledger-weekday {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  white-space: nowrap;
 }
 .ledger-day-totals {
   display: grid;
@@ -584,28 +681,8 @@ onActivated(() => { active = true; consumeQuery() }); onDeactivated(() => { acti
 .ledger-entry:last-child {
   border-bottom: 0;
 }
-.ledger-entry-title {
-  display: -webkit-box;
-  overflow: hidden;
-  overflow-wrap: anywhere;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  font-size: 15px;
-  font-weight: 500;
-}
-.ledger-entry-description {
-  display: block;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 12px;
-  overflow-wrap: anywhere;
-}
 .ledger-entry .number {
-  max-width: 48%;
-  white-space: normal;
-  text-align: right;
   font-size: 16px;
   font-weight: 600;
-  overflow-wrap: anywhere;
 }
 </style>

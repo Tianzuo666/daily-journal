@@ -1,17 +1,37 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { Calendar as VanCalendar, Popup as VanPopup, type CalendarDayItem } from 'vant'
+import { Calendar as VanCalendar, DatePicker as VanDatePicker, Popup as VanPopup, Popover as VanPopover, Icon as VanIcon, type CalendarDayItem, type DatePickerInstance } from 'vant'
 import 'vant/lib/calendar/style'
+import 'vant/lib/date-picker/style'
+import 'vant/lib/popover/style'
+import 'vant/lib/icon/style'
 import { localDate, monthBounds, validDate } from '../domain'
 import { offsetDay, offsetMonth } from '../ledger'
 
-const props = defineProps<{ modelValue?: string; end?: string; label?: string; range?: boolean; month?: boolean; optional?: boolean; min?: string; disabled?: boolean }>()
+const props = defineProps<{ modelValue?: string; end?: string; label?: string; range?: boolean; month?: boolean; optional?: boolean; min?: string; disabled?: boolean; markedMonths?: (year: number) => Set<string> }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string]; 'update:end': [value: string] }>()
 const open = ref(false), start = ref(''), finish = ref(''), side = ref<'start' | 'end'>('start')
 const panel = ref(''), year = ref(0), choosingMonth = ref(false), today = ref(localDate())
 const current = computed(() => side.value === 'start' ? start.value : finish.value)
 const date = (s: string) => new Date(s + 'T12:00:00')
-const minimum = computed(() => props.min || '1900-01-01')
+const minimum = computed(() => props.min && props.min > '2026-01-01' ? props.min : '2026-01-01')
+const minimumYear = computed(() => Number(minimum.value.slice(0, 4)))
+const yearOpen = ref(false), yearDraft = ref<string[]>([]), yearPicker = ref<DatePickerInstance>()
+const yearTrigger = ref<HTMLElement>(), yearWidth = ref(260)
+const yearMinimum = computed(() => date(minimum.value))
+// 每次打开时由设备当前年份计算上限，减少年份滚轮渲染数量。
+const yearMaximum = computed(() => new Date(Number(today.value.slice(0, 4)) + 10, 11, 31))
+// 只在确认年份后回写月份面板，取消保留原年份。
+function toggleYear() {
+  if (yearOpen.value) { yearOpen.value = false; return }
+  yearWidth.value = yearTrigger.value?.getBoundingClientRect().width || 260
+  yearDraft.value = [String(year.value)]
+  yearOpen.value = true
+}
+function selectYear(value: number) {
+  year.value = value
+  yearOpen.value = false
+}
 const limit = computed(() => date(monthBounds(panel.value).to))
 const first = computed(() => date([minimum.value, panel.value + '-01'].sort()[1]))
 const selected = computed(() => current.value && current.value.startsWith(panel.value) ? date(current.value) : null)
@@ -19,13 +39,16 @@ const invalid = computed(() => !!(start.value && (start.value < minimum.value ||
 const format = (s: string) => Number(s.slice(5, 7)) + '月' + Number(s.slice(8)) + '日'
 const labelMonth = (s: string) => s.slice(0, 4) + '年' + Number(s.slice(5)) + '月'
 const monthOf = (i: number) => year.value + '-' + String(i).padStart(2, '0')
+// 仅在月份面板显示时按年计算，十二个月份按钮共用结果。
+const marks = computed(() => props.markedMonths?.(year.value))
 const shortcuts = computed(() => ['今天', '昨天', '前天'].map((label, i) => ({ label, day: offsetDay(today.value, -i) })))
 
 // 只在确认时回写，安卓返回键优先消费最上层弹窗。
 function back(event: Event) {
   event.preventDefault()
   event.stopImmediatePropagation()
-  if (choosingMonth.value && !props.month) choosingMonth.value = false
+  if (yearOpen.value) yearOpen.value = false
+  else if (choosingMonth.value && !props.month) choosingMonth.value = false
   else open.value = false
 }
 watch(open, visible => {
@@ -44,6 +67,7 @@ function selectSide(field: 'start' | 'end') {
 function show() {
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
   today.value = localDate()
+  yearOpen.value = false
   start.value = props.month ? (props.modelValue || today.value.slice(0, 7)) + '-01' : props.modelValue || ''
   finish.value = props.end || ''
   side.value = 'start'
@@ -98,13 +122,37 @@ function markDay(item: CalendarDayItem) {
         <p v-else-if="!month && current" class="date-caption">{{ format(current) }} 周{{ '日一二三四五六'[date(current).getDay()] }}</p>
         <template v-if="choosingMonth">
           <div class="row">
-            <button type="button" class="icon-button" :disabled="year <= 1900" @click="year--">‹</button>
-            <input v-model.number="year" aria-label="年份" type="number" min="1900" max="9999" inputmode="numeric">
-            <button type="button" class="icon-button" :disabled="year >= 9999" @click="year++">›</button>
+            <button type="button" class="icon-button" :disabled="year <= minimumYear" @click="selectYear(year - 1)">‹</button>
+            <VanPopover v-model:show="yearOpen" placement="bottom" trigger="manual" :show-arrow="false" :offset="[0, 4]" class="year-popover">
+              <template #reference>
+                <button ref="yearTrigger" type="button" class="year-trigger" :aria-expanded="yearOpen" aria-haspopup="dialog" @click="toggleYear">
+                  <span>{{ year }}年</span>
+                  <VanIcon :name="yearOpen ? 'arrow-up' : 'arrow-down'" size="14" aria-hidden="true" />
+                </button>
+              </template>
+              <div v-if="yearOpen" class="year-picker-panel" :style="{ width: yearWidth + 'px' }">
+                <VanDatePicker ref="yearPicker" v-model="yearDraft" :columns-type="['year']"
+                  :min-date="yearMinimum" :max-date="yearMaximum" :show-toolbar="false" :visible-option-num="5"
+                  @confirm="selectYear(Number($event.selectedValues[0]))" />
+                <div class="year-picker-actions">
+                  <button type="button" class="secondary" @click="yearOpen = false">取消</button>
+                  <button type="button" class="primary" @click="yearPicker?.confirm()">确定</button>
+                </div>
+              </div>
+            </VanPopover>
+            <button type="button" class="icon-button" :disabled="year >= yearMaximum.getFullYear()" @click="selectYear(year + 1)">›</button>
           </div>
-          <div class="month-grid">
-            <button v-for="i in 12" :key="i" type="button" :class="panel === monthOf(i) ? 'primary' : 'secondary'" :disabled="!validDate(monthOf(i)+'-01') || monthOf(i) < minimum.slice(0,7)" @click="chooseMonth(monthOf(i))">{{ i }}月</button>
+          <div class="month-grid" :class="{ marked: marks }">
+            <button v-for="i in 12" :key="i" type="button"
+              :class="panel === monthOf(i) ? 'primary' : 'secondary'"
+              :aria-pressed="panel === monthOf(i)"
+              :aria-label="marks ? i + '月，' + (marks.has(monthOf(i)) ? '有账单' : '无账单') : undefined"
+              :disabled="!validDate(monthOf(i)+'-01') || monthOf(i) < minimum.slice(0,7)" @click="chooseMonth(monthOf(i))">
+              {{ i }}月
+              <span v-if="marks?.has(monthOf(i))" class="month-dot" aria-hidden="true"></span>
+            </button>
           </div>
+          <p v-if="marks" class="month-legend muted"><span class="month-dot" aria-hidden="true"></span>当月有账单</p>
         </template>
         <template v-else>
           <div class="toolbar">
@@ -114,7 +162,7 @@ function markDay(item: CalendarDayItem) {
           <div class="row">
             <button type="button" class="icon-button" aria-label="上月" :disabled="panel <= minimum.slice(0,7)" @click="panel = offsetMonth(panel, -1)">‹</button>
             <button type="button" class="month-label" @click="year = Number(panel.slice(0,4)); choosingMonth = true">{{ labelMonth(panel) }} ⌄</button>
-            <button type="button" class="icon-button" aria-label="下月" :disabled="panel === '9999-12'" @click="panel = offsetMonth(panel, 1)">›</button>
+            <button type="button" class="icon-button" aria-label="下月" :disabled="panel >= localDate(yearMaximum).slice(0,7)" @click="panel = offsetMonth(panel, 1)">›</button>
           </div>
           <VanCalendar :key="panel + side + current" :poppable="false" :show-title="false" :show-subtitle="false" :show-mark="false"
             :show-confirm="false" :safe-area-inset-bottom="false" :lazy-render="false" :first-day-of-week="1"
@@ -167,6 +215,10 @@ function markDay(item: CalendarDayItem) {
   --van-calendar-selected-day-color: var(--onAction);
   --van-calendar-selected-day-background: var(--action);
   --van-calendar-header-shadow: none;
+  --van-picker-background: var(--paper);
+  --van-picker-option-text-color: var(--muted);
+  --van-picker-mask-color: linear-gradient(var(--paper), transparent), linear-gradient(0deg, var(--paper), transparent);
+  --van-border-color: var(--line);
 }
 .date-scroll {
   display: grid;
@@ -177,6 +229,7 @@ function markDay(item: CalendarDayItem) {
   padding: 10px 0;
 }
 .date-scroll :deep(.van-calendar) { height: auto; }
+.date-scroll :deep(.van-picker-column__item--selected) { color: var(--onSoft); background: var(--soft); font-weight: 600; }
 .date-scroll :deep(.van-calendar__body) { flex: none; }
 .date-scroll :deep(.van-calendar__selected-day) { border-radius: 50%; }
 .date-scroll :deep(.date-today) { text-decoration: underline; }
@@ -189,7 +242,33 @@ function markDay(item: CalendarDayItem) {
   grid-template-columns: repeat(3, 1fr);
   gap: 8px;
 }
-.date-scroll input { text-align: center; }
+.month-grid.marked button { position: relative; min-height: 50px; }
+.month-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.month-grid .month-dot { position: absolute; bottom: 5px; left: calc(50% - 3px); }
+.month-legend { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.month-legend .month-dot { color: var(--action); }
+.date-scroll :deep(.van-popover__wrapper) { flex: 1; min-width: 0; }
+.year-trigger { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 12px; font-size: 18px; font-weight: 600; line-height: 1; }
+.year-picker-panel {
+  max-width: calc(100vw - 32px);
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+  box-shadow: 0 6px 24px #0002;
+  --van-picker-background: var(--paper);
+  --van-picker-option-text-color: var(--muted);
+  --van-picker-mask-color: linear-gradient(var(--paper), transparent), linear-gradient(0deg, var(--paper), transparent);
+  --van-border-color: var(--line);
+}
+.year-picker-panel :deep(.van-picker-column__item--selected) { color: var(--onSoft); background: var(--soft); font-weight: 600; }
+.year-picker-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.year-picker-actions .primary { background: var(--action); color: var(--onAction); }
 .date-sheet footer {
   display: grid;
   grid-template-columns: 1fr 2.6fr;

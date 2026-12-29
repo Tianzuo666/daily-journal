@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
+import AutoLoad from '../components/AutoLoad.vue'
+import BackButton from '../components/BackButton.vue'
+import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { showConfirmDialog } from 'vant'
+import { Cell as VanCell, CellGroup as VanCellGroup, Switch as VanSwitch, showConfirmDialog } from 'vant'
 import { useJournal, errorMessage } from '../stores/journal'
 import { native, files, type BackupFile } from '../native'
 import { allImages } from '../domain'
@@ -29,6 +31,7 @@ async function restore() {
     } finally { try { await files.discardStage({ token: stage.token }) } catch { /* 启动时清理遗留临时文件。 */ } }
   })
 }
+const backupLimit = ref(30)
 const size = (bytes: number) => bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`
 const exportBackup = (file: BackupFile) => action(() => store.exportBackup(file))
 // 删除前确认，保留用户已另存到应用外的副本。
@@ -38,15 +41,18 @@ onMounted(() => { if (native) void action(store.refreshFiles) })
 </script>
 
 <template>
-  <header class="page-header"><div><h1>备份</h1><p class="muted">{{ store.data.entries.filter(e => !e.deletedAt).length }} 笔账单 · {{ store.data.notes.filter(n => !n.deletedAt).length }} 篇记录</p></div><button class="icon-button" aria-label="返回设置" @click="router.push('/settings')">‹</button></header>
-  <section class="panel stack compact-stack"><p class="muted">最近生成本机完整备份：{{ stamp(store.device.backupAt) }}</p><p class="muted">最近成功另存到应用外：{{ stamp(store.device.exportedAt) }}</p><p class="muted">该文件包含的数据时间：{{ stamp(store.device.exportedDataAt) }}</p><label class="inline-check"><input type="checkbox" :checked="store.device.reminders !== false" @change="action(() => store.updateDevice({ reminders: ($event.target as HTMLInputElement).checked }))">7天未另存备份时，在应用内提醒</label><p class="muted">另存文件未加密，可能包含个人内容；卸载会删除应用内数据。</p></section>
-  <div class="section-label">备份与恢复</div>
-  <button class="setting-row" :disabled="store.busy" @click="backup"><span class="setting-symbol" aria-hidden="true">▣</span><span class="grow"><span>完整备份</span><p class="muted">账单、记录、图片、置顶排序和配色</p></span><span>›</span></button>
-  <button class="setting-row" :disabled="store.busy" @click="restore"><span class="setting-symbol" aria-hidden="true">↙</span><span class="grow"><span>从备份恢复</span><p class="muted">选择 ZIP 备份，覆盖前自动备份当前数据</p></span><span>›</span></button>
-  <div class="section-label">导出数据</div>
-  <button class="setting-row" :disabled="store.busy" @click="action(store.exportLedger)"><span class="setting-symbol" aria-hidden="true">▤</span><span class="grow"><span>导出账单 CSV</span><p class="muted">在表格工具中查看全部账单</p></span><span>›</span></button>
-  <button class="setting-row" :disabled="store.busy" @click="action(store.exportNotes)"><span class="setting-symbol" aria-hidden="true">▧</span><span class="grow"><span>导出记录与图片</span><p class="muted">ZIP 内含文字、图片和待办状态</p></span><span>›</span></button>
+  <header class="page-header subpage-header"><BackButton @click="router.push('/settings')" /><div><h1>备份</h1><p class="muted">{{ store.data.entries.filter(e => !e.deletedAt).length }} 笔账单 · {{ store.data.notes.filter(n => !n.deletedAt).length }} 篇记录</p></div></header>
+  <section class="panel stack compact-stack"><p class="muted">最近生成本机完整备份：{{ stamp(store.device.backupAt) }}</p><p class="muted">最近成功另存到应用外：{{ stamp(store.device.exportedAt) }}</p><p class="muted">该文件包含的数据时间：{{ stamp(store.device.exportedDataAt) }}</p><div class="row"><span class="muted">7天未另存时提醒</span><VanSwitch :model-value="store.device.reminders !== false" :disabled="store.busy" size="22" aria-label="备份提醒" @update:model-value="action(() => store.updateDevice({ reminders: $event }))" /></div><p class="muted">另存文件未加密，可能包含个人内容；卸载会删除应用内数据。</p></section>
+  <VanCellGroup title="备份与恢复">
+    <VanCell title="完整备份" label="账单、记录、图片、置顶排序和配色" icon="description-o" is-link :clickable="!store.busy" @click="!store.busy && backup()" />
+    <VanCell title="从备份恢复" label="选择 ZIP，覆盖前自动备份" icon="replay" is-link :clickable="!store.busy" @click="!store.busy && restore()" />
+  </VanCellGroup>
+  <VanCellGroup title="导出数据">
+    <VanCell title="导出账单 CSV" icon="bill-o" is-link :clickable="!store.busy" @click="!store.busy && action(store.exportLedger)" />
+    <VanCell title="导出记录与图片" icon="records-o" is-link :clickable="!store.busy" @click="!store.busy && action(store.exportNotes)" />
+  </VanCellGroup>
   <div class="section-label">本机备份 · {{ store.backups.length }} 份</div>
   <p v-if="!store.backups.length" class="muted">还没有备份</p>
-  <div v-for="file in store.backups" :key="file.path" class="backup-row"><div class="grow"><p>{{ file.name }}</p><p class="muted">{{ new Date(file.createdAt).toLocaleString('zh-CN') }} · {{ size(file.size) }}</p></div><button class="secondary" :disabled="store.busy" @click="exportBackup(file)">另存</button><button class="danger" :disabled="store.busy" @click="removeBackup(file)">删除</button></div>
+  <div v-for="file in store.backups.slice(0, backupLimit)" :key="file.path" class="backup-row"><div class="grow"><p>{{ file.name }}</p><p class="muted">{{ new Date(file.createdAt).toLocaleString('zh-CN') }} · {{ size(file.size) }}</p></div><button class="secondary" :disabled="store.busy" @click="exportBackup(file)">另存</button><button class="danger" :disabled="store.busy" @click="removeBackup(file)">删除</button></div>
+  <AutoLoad :finished="!(store.backups.length > backupLimit)" @load="backupLimit += 30" />
 </template>

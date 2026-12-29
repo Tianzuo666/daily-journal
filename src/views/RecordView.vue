@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import BackButton from '../components/BackButton.vue'
+import PhotoPreview from '../components/PhotoPreview.vue'
+import { Pagination as VanPagination, Checkbox as VanCheckbox } from 'vant'
+import 'vant/lib/pagination/style'
 import DateField from "../components/DateField.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { onBeforeRouteLeave, useRoute, useRouter } from "vue-router";
@@ -27,7 +31,11 @@ const saveError = ref(""),
   saving = ref(false),
   picking = ref(false),
   leaving = ref(false),
-  photo = ref("");
+  preview = ref<InstanceType<typeof PhotoPreview>>();
+// 长记录的待办和图片按页编辑，底层草稿仍保留全部内容供自动保存。
+const todoPage = ref(1), imagePage = ref(1);
+watch(() => draft.value.todos.length, length => { todoPage.value = Math.min(todoPage.value, Math.max(1, Math.ceil(length / 40))); });
+watch(() => draft.value.images.length, length => { imagePage.value = Math.min(imagePage.value, Math.max(1, Math.ceil(length / 30))); });
 const persisted = computed(() =>
   store.data.notes.some((n) => n.id === draft.value.id),
 );
@@ -88,6 +96,7 @@ async function done() {
 }
 async function addTodo() {
   draft.value.todos.push({ id: id(), text: "", done: false });
+  todoPage.value = Math.ceil(draft.value.todos.length / 40);
   await nextTick();
   document
     .querySelector<HTMLInputElement>(".check-row:last-child input[type=text]")
@@ -103,6 +112,7 @@ async function pickImages() {
     const result = await files.pickImages();
     if (result.images?.length) {
       draft.value.images.push(...result.images);
+      imagePage.value = Math.ceil(draft.value.images.length / 30);
       await flush();
     }
   } catch (error) {
@@ -133,12 +143,6 @@ async function removeNote() {
     store.notify(errorMessage(error));
   }
 }
-function back(event: Event) {
-  if (photo.value) {
-    event.preventDefault();
-    photo.value = "";
-  }
-}
 onBeforeRouteLeave(async () => {
   if (picking.value) return false;
   leaving.value = true;
@@ -152,7 +156,6 @@ onBeforeRouteLeave(async () => {
   }
 });
 onMounted(async () => {
-  window.addEventListener("journal-back", back);
   if (native) {
     const listener = await CapacitorApp.addListener("pause", () => {
       void flush().catch(() => undefined);
@@ -162,7 +165,6 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   clearTimeout(timer);
-  window.removeEventListener("journal-back", back);
   void removePause?.();
 });
 </script>
@@ -175,14 +177,8 @@ onUnmounted(() => {
   </div>
   <template v-else>
     <header class="page-header editor-header">
-      <button
-        class="icon-button"
-        aria-label="保存并返回"
-        :disabled="picking || leaving"
-        @click="done"
-      >
-        ‹</button
-      ><span class="muted">{{
+      <BackButton label="保存并返回" :disabled="picking || leaving" @click="done" />
+      <span class="muted">{{
         saving
           ? "正在保存…"
           : saveError
@@ -223,29 +219,26 @@ onUnmounted(() => {
       </label>
       <div class="stack" style="gap: 10px">
         <div
-          v-for="(todo, index) in draft.todos"
+          v-for="(todo, index) in draft.todos.slice((todoPage - 1) * 40, todoPage * 40)"
           :key="todo.id"
           class="check-row"
         >
-          <input
-            v-model="todo.done"
-            type="checkbox"
-            :aria-label="`完成待办：${todo.text}`"
-          /><input
+          <VanCheckbox v-model="todo.done" :disabled="picking || leaving" shape="square" :aria-label="`完成待办：${todo.text}`" /><input
             v-model="todo.text"
             type="text"
             :class="{ done: todo.done }"
             maxlength="1000"
             placeholder="待办内容"
             aria-label="待办内容"
-          /><button aria-label="删除待办" @click="draft.todos.splice(index, 1)">
+          /><button aria-label="删除待办" @click="draft.todos.splice((todoPage - 1) * 40 + index, 1)">
             ×
           </button>
         </div>
       </div>
+      <VanPagination v-if="draft.todos.length > 40" v-model="todoPage" :total-items="draft.todos.length" :items-per-page="40" mode="simple" prev-text="上一页待办" next-text="下一页待办" />
       <div class="attachments" style="margin-top: 20px">
         <div
-          v-for="(image, index) in draft.images"
+          v-for="(image, index) in draft.images.slice((imagePage - 1) * 30, imagePage * 30)"
           :key="image.file"
           class="attachment"
         >
@@ -253,15 +246,16 @@ onUnmounted(() => {
             :src="imageUrl(store.imageDirectory, image.file)"
             :alt="image.name"
             loading="lazy"
-            @click="photo = imageUrl(store.imageDirectory, image.file)"
+            @click="preview?.open(draft.images, (imagePage - 1) * 30 + index)"
           /><button
             :aria-label="`移除图片${index + 1}`"
-            @click="draft.images.splice(index, 1)"
+            @click="draft.images.splice((imagePage - 1) * 30 + index, 1)"
           >
             ×
           </button>
         </div>
       </div>
+      <VanPagination v-if="draft.images.length > 30" v-model="imagePage" :total-items="draft.images.length" :items-per-page="30" mode="simple" prev-text="上一页图片" next-text="下一页图片" />
       <div class="toolbar" style="margin-top: 20px">
         <button class="secondary" @click="addTodo">＋ 待办</button
         ><button class="secondary" :disabled="picking" @click="pickImages">
@@ -289,19 +283,6 @@ onUnmounted(() => {
         删除这篇记录
       </button>
     </fieldset>
-    <div
-      v-if="photo"
-      class="photo-viewer"
-      role="dialog"
-      aria-label="图片预览"
-      @click.self="photo = ''"
-    >
-      <img :src="photo" alt="记录图片" /><button
-        aria-label="关闭图片预览"
-        @click="photo = ''"
-      >
-        ×
-      </button>
-    </div>
+    <PhotoPreview ref="preview" />
   </template>
 </template>

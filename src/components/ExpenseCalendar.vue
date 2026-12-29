@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import AutoLoad from './AutoLoad.vue'
 import { computed, ref, watch } from 'vue'
 import { counted, money, monthBounds, type Entry, type LedgerFilter } from '../domain'
 import { useJournal } from '../stores/journal'
@@ -36,6 +37,8 @@ const dates = computed(() => {
 })
 const amount = (d: string) => totals.value.get(d)?.[type.value] ?? 0
 const peak = computed(() => Math.max(1,...dates.value.map(amount)))
+const entryLimit = ref(40)
+watch(day, () => { entryLimit.value = 40 })
 const items = computed(() => props.rows.filter(e => e.date === day.value))
 const short = (value: number) => value >= 10000000000 ? (value/10000000000).toFixed(1)+'亿' : value >= 1000000 ? (value/1000000).toFixed(1)+'万' : value >= 100000 ? (value/100000).toFixed(1)+'千' : String(+((value/100).toFixed(2)))
 // 跨月筛选内翻页不收窄原范围，翻到范围外时切换至目标自然月。
@@ -49,7 +52,7 @@ function move(next: string, today = false) {
 <template>
   <section class="panel stack compact-stack">
     <div class="row">
-      <button class="icon-button" aria-label="上月" :disabled="month === '1900-01'" @click="move(offsetMonth(month,-1))">‹</button>
+      <button class="icon-button" aria-label="上月" :disabled="month <= '2026-01'" @click="move(offsetMonth(month,-1))">‹</button>
       <DateField month :model-value="month" @update:model-value="move($event)" />
       <button class="icon-button" aria-label="下月" :disabled="month === '9999-12'" @click="move(offsetMonth(month,1))">›</button>
       <button class="text-link" @click="move(store.today.slice(0,7),true)">今天</button>
@@ -67,11 +70,19 @@ function move(next: string, today = false) {
     <div class="row wrap"><strong>{{ day }}</strong><button class="text-link" @click="emit('details',day)">查看当天明细 ›</button></div>
     <p v-if="day > store.today" class="muted">未来账单，到当天计入统计</p>
     <p v-else><span v-if="filter.type !== 'income'">支出 ¥{{ money(totals.get(day)?.expense || 0) }}　</span><span v-if="filter.type !== 'expense'">收入 ¥{{ money(totals.get(day)?.income || 0) }}</span></p>
-    <button v-for="e in items" :key="e.id" class="ledger-row" @click="emit('edit', e)">
+    <button v-for="e in items.slice(0, entryLimit)" :key="e.id" class="ledger-row" @click="emit('edit', e)">
       <CategoryIcon :category="store.data.categories.find(c => c.id === e.categoryId)" />
-      <span class="grow">{{ e.remark || store.data.categories.find(c => c.id === e.categoryId)?.name }}{{ e.excluded ? ' · 不计入' : '' }}</span>
-      <span>{{ e.type === 'income' ? '+' : '−' }}¥{{ money(e.amountCents) }}</span>
+      <span class="grow">
+        <span class="ledger-line">
+          <span class="ledger-category">{{ store.data.categories.find(c => c.id === e.categoryId)?.name || '未分类' }}</span>
+          <time v-if="e.time" :datetime="e.time">{{ e.time }}</time>
+          <span v-if="e.excluded" class="ledger-meta">不计入</span>
+          <span class="number">{{ e.type === 'income' ? '+' : '−' }}¥{{ money(e.amountCents) }}</span>
+        </span>
+        <span v-if="e.remark.trim()" class="ledger-remark">{{ e.remark.trim() }}</span>
+      </span>
     </button>
+    <AutoLoad :finished="!(items.length > entryLimit)" @load="entryLimit += 40" />
     <p v-if="!items.length" class="muted">当天没有符合条件的账单</p>
     <button class="primary full" @click="emit('add',day)">＋ 记这一天</button>
   </section>

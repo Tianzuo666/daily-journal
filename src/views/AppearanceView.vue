@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import BackButton from '../components/BackButton.vue'
 import { onUnmounted, ref } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { useJournal, clone, errorMessage } from '../stores/journal'
@@ -30,7 +31,7 @@ onUnmounted(() => applyTheme(store.data.appearance, systemDark()))
 </script>
 
 <template>
-  <header class="page-header"><div><h1>外观配色</h1><p class="muted">切换后立即应用</p></div><button class="icon-button" aria-label="返回设置" @click="router.push('/settings')">‹</button></header>
+  <header class="page-header subpage-header"><BackButton @click="router.push('/settings')" /><div><h1>外观配色</h1><p class="muted">切换后立即应用</p></div></header>
   <div class="section-label">显示模式</div><div class="segmented"><button v-for="item in ([['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']] as const)" :key="item[0]" :class="{ active: draft.mode === item[0] }" :aria-pressed="draft.mode === item[0]" @click="mode(item[0])">{{ item[1] }}</button></div>
   <div class="section-label">预设配色</div><div class="palette-grid"><button v-for="(value, key) in presets" :key="key" class="palette" :class="{ active: draft.preset === key }" :aria-pressed="draft.preset === key" @click="preset(key)"><span class="swatches"><span :style="{ background: value.light }"></span><span :style="{ background: value.dark }"></span><span :style="{ background: value.background }"></span></span>{{ value.name }}</button></div>
   <button class="secondary full" style="margin-top:14px" @click="preset('custom')">自定义配色</button>

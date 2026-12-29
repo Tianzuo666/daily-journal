@@ -16,6 +16,13 @@ import './style.css'
 import 'vant/lib/button/style'
 import 'vant/lib/popup/style'
 import 'vant/lib/dialog/style'
+import 'vant/lib/cell/style'
+import 'vant/lib/cell-group/style'
+import 'vant/lib/checkbox/style'
+import 'vant/lib/switch/style'
+import 'vant/lib/search/style'
+import 'vant/lib/radio/style'
+import 'vant/lib/radio-group/style'
 
 const router = createRouter({
   history: createWebHashHistory(),
